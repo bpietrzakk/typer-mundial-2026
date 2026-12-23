@@ -4,11 +4,15 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, EmailStr, Field
 
 
+# the database cannot hold this character in text
+_NO_NUL = r"^[^\x00]*$"
+
+
 # --- auth: request bodies ---
 
 class RegisterRequest(BaseModel):
     # min/max are conservative — frontend mirrors these limits
-    nick: str = Field(min_length=2, max_length=32)
+    nick: str = Field(min_length=2, max_length=32, pattern=_NO_NUL)
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 
@@ -192,7 +196,7 @@ class CreateLeagueRequest(BaseModel):
 
 class JoinLeagueRequest(BaseModel):
     # join codes are exactly 8 chars from a fixed alphabet (domain/leagues.py)
-    join_code: str = Field(min_length=8, max_length=8)
+    join_code: str = Field(min_length=8, max_length=8, pattern=_NO_NUL)
 
 
 class LeagueSummary(BaseModel):

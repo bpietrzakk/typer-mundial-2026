@@ -221,6 +221,26 @@ def test_join_when_already_member_returns_409(monkeypatch):
     assert "Już" in resp.json()["detail"]
 
 
+def test_join_code_with_a_nul_character_returns_422(monkeypatch):
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: USER)
+    seen = []
+    monkeypatch.setattr(leagues_module, "join_league", lambda code, uid: seen.append(code))
+    resp = client.post(
+        "/leagues/join", json={"join_code": "ABCD\x00345"}, cookies=_cookie_for(USER),
+    )
+    assert resp.status_code == 422
+    assert seen == []
+
+
+def test_preview_code_with_a_nul_character_is_not_found(monkeypatch):
+    seen = []
+    monkeypatch.setattr(leagues_module, "get_league_preview_by_code", seen.append)
+    resp = client.get("/leagues/preview/ABCD%00345")
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Nie znaleziono ligi z tym kodem"
+    assert seen == []
+
+
 def test_join_with_short_code_returns_422(monkeypatch):
     monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: USER)
     resp = client.post(

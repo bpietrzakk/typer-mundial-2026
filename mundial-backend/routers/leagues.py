@@ -170,7 +170,8 @@ def join_existing_league(
 # lands in /{league_id}/ranking
 @router.get("/preview/{code}", response_model=LeaguePreviewResponse)
 def preview_league(code: str = Path(min_length=1, max_length=32)) -> dict:
-    preview = get_league_preview_by_code(code)
+    # a code with a NUL character matches no league, the database cannot take it
+    preview = None if "\x00" in code else get_league_preview_by_code(code)
     if preview is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

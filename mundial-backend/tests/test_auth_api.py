@@ -852,3 +852,13 @@ def test_mail_and_sign_up_limits_count_requests_as_they_start(
     ])
 
     assert statuses == {200: allowed, 429: 30 - allowed}
+
+
+def test_register_nick_with_a_nul_character_returns_422(monkeypatch):
+    seen = []
+    monkeypatch.setattr(auth_module, "create_user", lambda *a: seen.append(a))
+    resp = client.post(
+        "/auth/register", json={"nick": "bar\x00tek", "email": "b@example.com", "password": "password-123"},
+    )
+    assert resp.status_code == 422
+    assert seen == []
