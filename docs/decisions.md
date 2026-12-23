@@ -386,3 +386,32 @@ istniejących danych.
 
 **Kiedy zrewidować.** Przy najbliższej migracji tabeli `users`: unikalny indeks
 na `lower(email)`, po sprawdzeniu danych.
+
+---
+
+## 016 — Długość sesji, limity prób i granice odpowiedzi API (2026-12-23) — doprecyzowuje #003 i #007
+
+**Kontekst.** Porządki: sesja ma mieć koniec, a limity, cache obrazków i
+odpowiedzi API jasne granice. Bez migracji, bez nowych zależności i bez
+ustawień, które trzeba zmienić na produkcji.
+
+**Decyzja.**
+- Sesja: cookie niesie czas zalogowania (`auth_time`), odnawianie go przenosi.
+  Po 180 dniach od zalogowania (`SESSION_MAX_AGE_DAYS`, opcjonalnie) trzeba
+  zalogować się ponownie. Cookie wydane wcześniej, bez tego pola, zostaje ważne
+  i dostaje czas przy pierwszym odnowieniu. Zmiana hasła liczy się jako nowe
+  logowanie (hasło jest wtedy wpisywane).
+- Ponowne wysłanie weryfikacji: limit na adres IP i na adres e-mail, jak przy
+  resecie hasła.
+- Dołączanie do ligi: 10 kodów bez ligi w 15 minut na zalogowanego gracza daje
+  15 minut przerwy. Udane dołączenie i ponowne otwarcie zaproszenia do własnej
+  ligi się nie liczą. Jak w #007, stan jest w pamięci procesu.
+- Proxy obrazków: adres to sam plik o zwykłej ścieżce (bez `?`, `#` i innych
+  zapisów tej samej nazwy), cache na dysku do 50 MB i 2000 obrazków.
+- Odpowiedzi API: nagłówki `nosniff`, `X-Frame-Options: DENY` i
+  `Referrer-Policy` jak na froncie; błędy 422 bez przesłanych wartości; hasło
+  przy logowaniu do 128 znaków.
+
+**Alternatywy.** Sesje zapisane w bazie (można unieważniać pojedyncze) —
+wymagają migracji. Limit dołączania po adresie IP — za dwoma proxy jeden adres
+może oznaczać wielu graczy.

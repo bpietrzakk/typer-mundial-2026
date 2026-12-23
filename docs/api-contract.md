@@ -7,6 +7,10 @@ Zasady ogólne:
 - Wszystkie endpointy wymagają zalogowania (cookie `access_token`), chyba że napisano inaczej. Brak → 401.
 - „Admin” = `get_admin_user` (email w `ADMIN_EMAILS`, [decisions.md](decisions.md) #015). „Właściciel ligi” = `private_leagues.owner_user_id`. „Członek ligi” = wiersz w `private_league_members`.
 - Komunikaty błędów (`detail`) po polsku. Daty w ISO 8601 UTC.
+- Błędy walidacji (422): lista `{"type", "loc", "msg", "ctx"}`, `ctx` tylko z granicami reguły; przesłane wartości nie wracają w odpowiedzi.
+- Każda odpowiedź ma `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` i `Referrer-Policy: strict-origin-when-cross-origin`.
+- Sesja odnawia się przy korzystaniu z aplikacji, najdłużej 180 dni od zalogowania (`SESSION_MAX_AGE_DAYS`), potem 401 ([decisions.md](decisions.md) #016). Hasło przy logowaniu ma najwyżej 128 znaków, jak przy rejestracji.
+- Limity (429): `POST /auth/resend-verification` — 3 na godzinę na adres IP i na adres e-mail; `POST /leagues/join` — po 10 kodach bez ligi w 15 minut gracz czeka 15 minut. Wielkość liter w kodzie nie ma znaczenia.
 - Stare endpointy (`GET /matches`, `GET /ranking`, `GET /ranking/{league_id}`, `/bonus/*`, `/matches/bootstrap`) zostają bez zmian jako archiwum Mundialu, dopóki front z nich nie zrezygnuje.
 
 ## Wspólne kształty
@@ -295,7 +299,7 @@ Generowanie w tle: scheduler synchronizacji (`services/sync.run_scheduler`) co t
 
 | Metoda | Ścieżka | Opis |
 |---|---|---|
-| GET | `/img/crest?url=` | Publiczny (bez logowania). Zwraca obrazek spod `url`, ale tylko `https://crests.football-data.org/...` (inny host, schemat, port albo login w URL → **400** „Niedozwolony adres obrazka”). Pobiera raz przez `httpx` (timeout 5 s, bez przekierowań, tylko `image/*` do 2 MB), potem serwuje z pamięci (LRU, 500 obrazków) albo z dysku (`CREST_CACHE_DIR`, domyślnie katalog tymczasowy systemu, `/tmp/czutka-crests`). Odpowiedź: oryginalny `Content-Type` + `Cache-Control: public, max-age=604800, immutable`. Błąd po stronie football-data (status ≠ 200, nie obrazek, timeout) → **502** „Nie udało się pobrać obrazka”, bez zapisu do cache. |
+| GET | `/img/crest?url=` | Publiczny (bez logowania). Zwraca obrazek spod `url`, ale tylko `https://crests.football-data.org/...` (inny host, schemat, port, login w URL, `?` albo `#` → **400** „Niedozwolony adres obrazka”). Ścieżka to zwykły plik: nazwy z liter, cyfr, `_`, `-` i pojedynczych kropek, rozdzielone `/`; inne zapisy (procenty, `.`/`..`, `//`, `;`, `/` na końcu, znaki spoza ASCII) → **400**. Pobiera raz przez `httpx` (timeout 5 s, bez przekierowań, tylko `image/*` do 2 MB), potem serwuje z pamięci (LRU, 500 obrazków) albo z dysku (`CREST_CACHE_DIR`, domyślnie katalog tymczasowy systemu, `/tmp/czutka-crests`; do 50 MB i 2000 obrazków, po przekroczeniu najstarsze znikają do 90% limitu). Odpowiedź: oryginalny `Content-Type` + `Cache-Control: public, max-age=604800, immutable`. Błąd po stronie football-data (status ≠ 200, nie obrazek, timeout) → **502** „Nie udało się pobrać obrazka”, bez zapisu do cache. |
 
 Front buduje adres w `src/utils/imageProxy.js`: `${VITE_API_URL || '/api'}/img/crest?url=<encodeURIComponent(crest_url)>`; adresy spoza football-data idą bez zmian. Service worker przepuszcza te żądania do zwykłego cache przeglądarki.
 
