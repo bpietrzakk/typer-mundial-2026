@@ -81,7 +81,8 @@ _EMAIL_TAKEN_MSG = "Użytkownik z tym adresem email już istnieje"
 _LOGIN_RATE_LIMIT: dict[str, RateLimitState] = {}         # failed logins per IP
 _LOGIN_EMAIL_RATE_LIMIT: dict[str, RateLimitState] = {}   # failed logins per email
 _REGISTER_RATE_LIMIT: dict[str, RateLimitState] = {}      # sign-ups per IP
-_RESEND_RATE_LIMIT: dict[str, RateLimitState] = {}
+_RESEND_RATE_LIMIT: dict[str, RateLimitState] = {}                 # per IP
+_RESEND_EMAIL_RATE_LIMIT: dict[str, RateLimitState] = {}           # per email
 _FORGOT_PASSWORD_RATE_LIMIT: dict[str, RateLimitState] = {}        # per IP
 _FORGOT_PASSWORD_EMAIL_RATE_LIMIT: dict[str, RateLimitState] = {}  # per email
 
@@ -94,7 +95,8 @@ def reset_rate_limits() -> None:
     # used by tests so attempts don't leak between them
     for store in (
         _LOGIN_RATE_LIMIT, _LOGIN_EMAIL_RATE_LIMIT, _REGISTER_RATE_LIMIT,
-        _RESEND_RATE_LIMIT, _FORGOT_PASSWORD_RATE_LIMIT, _FORGOT_PASSWORD_EMAIL_RATE_LIMIT,
+        _RESEND_RATE_LIMIT, _RESEND_EMAIL_RATE_LIMIT,
+        _FORGOT_PASSWORD_RATE_LIMIT, _FORGOT_PASSWORD_EMAIL_RATE_LIMIT,
     ):
         store.clear()
 
@@ -218,13 +220,17 @@ def register(body: RegisterRequest, request: Request, response: Response) -> dic
 @router.post("/resend-verification", status_code=status.HTTP_204_NO_CONTENT)
 def resend_verification(body: ResendVerificationRequest, request: Request) -> None:
     ip = _client_ip(request)
+    email_key = body.email.lower()
     now = datetime.now(timezone.utc)
-    _raise_if_locked([(_RESEND_RATE_LIMIT, ip)], now)
+    # per IP and per email, like forgot-password: the lock applies to any
+    # address, so it reveals nothing about accounts
+    _raise_if_locked([(_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)], now)
     # count the attempt before doing work
-    _count_attempt(
-        _RESEND_RATE_LIMIT, ip, now,
-        RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
-    )
+    for store, key in ((_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)):
+        _count_attempt(
+            store, key, now,
+            RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
+        )
 
     # always 204 — never reveal whether the email exists or is already verified.
     # only sends a new link for an existing, still-unverified account

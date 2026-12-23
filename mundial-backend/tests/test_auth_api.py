@@ -275,6 +275,25 @@ def test_resend_verification_unknown_email_still_204(monkeypatch):
     assert calls == []
 
 
+def test_resend_verification_is_limited_per_mailbox(monkeypatch):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: FAKE_USER)
+    monkeypatch.setattr(auth_module, "create_email_verification_token", lambda *a: None)
+    sent = []
+    monkeypatch.setattr(auth_module, "send_verification_email", lambda to, token: sent.append(to))
+
+    def resend(email, ip):
+        return client.post("/auth/resend-verification", json={"email": email}, headers={"x-forwarded-for": ip})
+
+    spellings = ("b@example.com", "B@example.com", "b@EXAMPLE.com")
+    for i, email in enumerate(spellings):
+        assert resend(email, f"3.3.3.{i}").status_code == 204
+
+    assert resend("b@example.com", "4.4.4.4").status_code == 429
+    assert len(sent) == len(spellings)
+    # another mailbox is not affected
+    assert resend("c@example.com", "4.4.4.4").status_code == 204
+
+
 # --- login gate when REQUIRE_VERIFIED_EMAIL=true ---
 
 def test_login_blocked_for_unverified_when_required(monkeypatch):
