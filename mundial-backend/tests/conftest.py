@@ -35,3 +35,14 @@ def _fresh_auth_rate_limits():
     if auth is not None:
         auth.reset_rate_limits()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _admin_check_without_database(request, monkeypatch):
+    # unit tests fake their users and have no database: there a listed address maps
+    # to the signed in user and to no other account. integration tests ask postgres
+    deps = sys.modules.get("routers.deps")
+    if deps is not None and request.node.get_closest_marker("integration") is None:
+        monkeypatch.setattr(deps, "is_oldest_account_with_email", lambda user_id, email: True)
+        monkeypatch.setattr(deps, "count_accounts_with_email", lambda email: 1)
+    yield

@@ -358,3 +358,31 @@ endpointy follow. Front usuwa przyciski „Obserwuj”, krok wyboru rozgrywek w
 odrzucone, bo stare ligi dalej działałyby bez jokera i z innymi zasadami niż
 nowe. Usunięcie `user_competitions` i endpointów follow od razu — odrzucone,
 bo zepsułoby stare klienty i rollback; to zrobi osobna migracja contract.
+
+---
+
+## 015 — E-mail bez względu na wielkość liter (2026-12-23) — doprecyzowuje #005
+
+**Kontekst.** Adres e-mail ma działać tak samo, niezależnie od tego, jakimi
+literami ktoś go wpisze, a jeden adres ma wskazywać jedno konto.
+
+**Decyzja.**
+- Ten sam adres = równe po `lower()` w Pythonie (`domain/emails.py`). SQL-owe
+  `lower()` tylko zawęża wyszukiwanie.
+- Rejestracja na adres, który ma już konto, dostaje 409 jak przy zajętym adresie.
+  Rejestracje ustawiają się w kolejce na blokadzie doradczej w transakcji.
+- Logowanie, reset hasła i ponowne wysłanie weryfikacji: wygrywa dokładna
+  pisownia, a bez niej jedyne konto z tym adresem. Gdy kont jest kilka i żadne
+  nie pasuje dokładnie, nie zgadujemy.
+- Admin (`ADMIN_EMAILS`, dowolna wielkość liter): adres z listy wskazuje jedno
+  konto, najstarsze z tym adresem.
+- Konta admina nie da się usunąć (409, z ustawień i z panelu), dopóki inne konto
+  ma ten sam adres.
+- Zapisane dane zostają bez zmian, bez migracji.
+
+**Alternatywy.** Unikalny indeks na `lower(email)` albo `citext` — docelowo
+lepsze, ale wymaga migracji. Zapisywanie adresów małymi literami — wymaga zmiany
+istniejących danych.
+
+**Kiedy zrewidować.** Przy najbliższej migracji tabeli `users`: unikalny indeks
+na `lower(email)`, po sprawdzeniu danych.
