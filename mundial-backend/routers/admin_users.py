@@ -7,12 +7,13 @@ from db.queries import (
     delete_user,
     get_admin_stats,
     get_user_bonus_summary,
+    get_user_by_id,
     list_all_leagues_for_admin,
     list_all_users_for_admin,
     list_league_members,
     list_user_predictions,
 )
-from routers.deps import get_admin_user, is_admin_email
+from routers.deps import ensure_account_can_be_deleted, get_admin_user, is_admin
 from schemas.models import AdminLeagueEntry, AdminUserEntry, AdminStatsResponse, MyPredictionEntry, ResetCodeResponse
 
 
@@ -24,7 +25,7 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 def list_users(_admin: dict = Depends(get_admin_user)) -> list[dict]:
     users = list_all_users_for_admin()
     for u in users:
-        u["is_admin"] = is_admin_email(u["email"])
+        u["is_admin"] = is_admin(u)
     return users
 
 
@@ -55,6 +56,9 @@ def admin_delete_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Nie możesz usunąć własnego konta stąd — użyj ustawień",
         )
+    target = get_user_by_id(user_id)
+    if target is not None:
+        ensure_account_can_be_deleted(target)
     delete_user(user_id)
 
 

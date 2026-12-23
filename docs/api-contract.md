@@ -5,7 +5,7 @@ Model danych: [data-model.md](data-model.md), zasady punktacji: [scoring.md](sco
 
 Zasady ogólne:
 - Wszystkie endpointy wymagają zalogowania (cookie `access_token`), chyba że napisano inaczej. Brak → 401.
-- „Admin” = `get_admin_user` (email w `ADMIN_EMAILS`). „Właściciel ligi” = `private_leagues.owner_user_id`. „Członek ligi” = wiersz w `private_league_members`.
+- „Admin” = `get_admin_user` (email w `ADMIN_EMAILS`, [decisions.md](decisions.md) #015). „Właściciel ligi” = `private_leagues.owner_user_id`. „Członek ligi” = wiersz w `private_league_members`.
 - Komunikaty błędów (`detail`) po polsku. Daty w ISO 8601 UTC.
 - Stare endpointy (`GET /matches`, `GET /ranking`, `GET /ranking/{league_id}`, `/bonus/*`, `/matches/bootstrap`) zostają bez zmian jako archiwum Mundialu, dopóki front z nich nie zrezygnuje.
 

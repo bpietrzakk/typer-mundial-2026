@@ -3,6 +3,10 @@
 
 
 
+class EmailTaken(Exception):
+    pass
+
+
 class MatchNotFound(Exception):
     pass
 

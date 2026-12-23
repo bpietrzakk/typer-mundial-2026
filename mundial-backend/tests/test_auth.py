@@ -111,7 +111,9 @@ def test_token_without_iat_is_renewed():
 
 
 def test_create_access_token_accepts_a_fixed_now():
-    issued = NOW - timedelta(days=2)
+    # decoding checks 'exp' against the real clock, so the fixed NOW above would
+    # go stale here: issue relative to the current time instead
+    issued = datetime.now(timezone.utc) - timedelta(days=2)
     token = create_access_token(user_id=1, nick="x", secret=SECRET, expires_days=7, now=issued)
     assert decode_access_token(token, SECRET)["iat"] == _ts(issued)
 

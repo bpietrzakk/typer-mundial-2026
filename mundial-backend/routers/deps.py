@@ -3,9 +3,12 @@ from datetime import datetime, timezone
 
 from fastapi import Cookie, Depends, HTTPException, Response, status
 
-from db.queries import get_user_by_id
+from db.queries import count_accounts_with_email, get_user_by_id, is_oldest_account_with_email
 from domain.auth import decode_access_token, is_token_revoked, should_renew_token
 from routers.auth_cookie import issue_auth_cookie
+
+
+_ADMIN_DELETE_BLOCKED_MSG = "Nie można usunąć konta admina, dopóki inne konto ma ten sam adres email"
 
 
 def _admin_emails() -> set[str]:
@@ -15,10 +18,20 @@ def _admin_emails() -> set[str]:
     return {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
-def is_admin_email(email: str) -> bool:
-    # single source of truth for "is this user an admin" — used by the deps
-    # below and by the auth router to stamp is_admin on register/login
-    return email.lower() in _admin_emails()
+def is_admin(user: dict) -> bool:
+    # single source of truth for "is this user an admin": the address is on the list
+    # (any letter case) and it maps to this account (decisions #015).
+    # used by get_current_user below and to stamp is_admin in the auth and admin routers
+    if user["email"].lower() not in _admin_emails():
+        return False
+    return is_oldest_account_with_email(user["id"], user["email"])
+
+
+def ensure_account_can_be_deleted(user: dict) -> None:
+    # for both deletion endpoints. an admin account stays while another account has
+    # the same address, so a listed address keeps mapping to it (decisions #015)
+    if is_admin(user) and count_accounts_with_email(user["email"]) > 1:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_ADMIN_DELETE_BLOCKED_MSG)
 
 
 def get_current_user(
@@ -64,14 +77,14 @@ def get_current_user(
         issue_auth_cookie(response, user["id"], user["nick"])
 
     # stamp admin flag so /auth/me and every protected route can expose it
-    user["is_admin"] = is_admin_email(user["email"])
+    user["is_admin"] = is_admin(user)
     return user
 
 
 def get_admin_user(current_user: dict = Depends(get_current_user)) -> dict:
-    # admin == email is on the ADMIN_EMAILS list in .env (case-insensitive)
+    # admin == see is_admin, stamped by get_current_user
     # see docs/decisions.md #005 for why we don't use a users.is_admin column
-    if not is_admin_email(current_user["email"]):
+    if not current_user["is_admin"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Brak uprawnień",

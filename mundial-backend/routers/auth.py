@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from psycopg2.errors import UniqueViolation
 
 from db.queries import (
+    EmailTaken,
     change_password,
     create_email_verification_token,
     create_password_reset_token,
@@ -43,7 +44,7 @@ from domain.rate_limit import (
     record_attempt,
 )
 from routers.auth_cookie import clear_auth_cookie, issue_auth_cookie
-from routers.deps import get_current_user, is_admin_email
+from routers.deps import ensure_account_can_be_deleted, get_current_user, is_admin
 from schemas.models import (
     ChangeNickRequest,
     ChangePasswordRequest,
@@ -70,6 +71,8 @@ _VERIFICATION_TTL = timedelta(hours=24)
 
 # password reset links are valid for 1 hour
 _RESET_TTL = timedelta(hours=1)
+
+_EMAIL_TAKEN_MSG = "Użytkownik z tym adresem email już istnieje"
 
 
 # in-memory rate-limit stores. good enough for a single-instance deploy
@@ -182,6 +185,8 @@ def register(body: RegisterRequest, request: Request, response: Response) -> dic
     pwd_hash = hash_password(body.password)
     try:
         user = create_user(body.nick, body.email, pwd_hash)
+    except EmailTaken:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_EMAIL_TAKEN_MSG)
     except UniqueViolation as e:
         msg = "Email lub nick jest już zajęty"
         
@@ -189,7 +194,7 @@ def register(body: RegisterRequest, request: Request, response: Response) -> dic
         detail = e.diag.message_detail if e.diag else ""
         
         if constraint == "users_email_key" or (detail and "email" in detail):
-            msg = "Użytkownik z tym adresem email już istnieje"
+            msg = _EMAIL_TAKEN_MSG
         elif constraint == "users_nick_key" or (detail and "nick" in detail):
             msg = "Użytkownik z takim nickiem już istnieje"
             
@@ -198,7 +203,7 @@ def register(body: RegisterRequest, request: Request, response: Response) -> dic
             detail=msg,
         )
 
-    user["is_admin"] = is_admin_email(user["email"])
+    user["is_admin"] = is_admin(user)
     _issue_verification(user)
 
     # when verification is required we don't hand out a session yet — the user
@@ -333,7 +338,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
             detail="Potwierdź swój adres email zanim się zalogujesz",
         )
 
-    user["is_admin"] = is_admin_email(user["email"])
+    user["is_admin"] = is_admin(user)
     issue_auth_cookie(response, user["id"], user["nick"])
     # password_hash is stripped automatically by UserResponse (it has no such field)
     return user
@@ -378,7 +383,7 @@ def change_nick(
             status_code=status.HTTP_409_CONFLICT,
             detail="Ten nick jest już zajęty",
         )
-    updated["is_admin"] = is_admin_email(updated["email"])
+    updated["is_admin"] = is_admin(updated)
     # re-issue cookie so the nick in the JWT matches the new one
     issue_auth_cookie(response, updated["id"], updated["nick"])
     return updated
@@ -414,5 +419,6 @@ def delete_account(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Hasło jest nieprawidłowe",
         )
+    ensure_account_can_be_deleted(current_user)
     delete_user(current_user["id"])
     clear_auth_cookie(response)

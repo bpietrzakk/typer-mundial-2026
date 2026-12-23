@@ -5,6 +5,8 @@
 from psycopg2.extras import RealDictCursor
 
 from db.connection import get_conn, release_conn
+from db.queries.errors import EmailTaken
+from domain.emails import account_for_email, same_email
 
 SQL_INSERT_USER = """
     INSERT INTO users (nick, email, password_hash)
@@ -12,11 +14,26 @@ SQL_INSERT_USER = """
     RETURNING id, nick, email, email_verified, created_at
 """
 
-SQL_GET_USER_BY_EMAIL = """
+# emails are matched ignoring letter case, oldest account first.
+# lower() here only narrows the search, domain.emails.same_email has the final say
+SQL_LIST_ACCOUNTS_BY_EMAIL = """
+    SELECT id, email
+    FROM users
+    WHERE lower(email) = lower(%s)
+    ORDER BY id
+"""
+
+# the only query that reads password_hash, for the one account picked above
+SQL_GET_LOGIN_USER = """
     SELECT id, nick, email, password_hash, email_verified, created_at
     FROM users
-    WHERE email = %s
+    WHERE id = %s
 """
+
+# sign-ups take turns, so each one sees the accounts made before it. the lock is
+# transaction level: released on commit/rollback, works behind Neon's pooler too
+SQL_LOCK_SIGN_UP = "SELECT pg_advisory_xact_lock(%s)"
+_SIGN_UP_LOCK_KEY = 20261223
 
 # password_changed_at is only for the auth dependency (token revocation),
 # get_current_user pops it before the dict goes anywhere else
@@ -118,15 +135,35 @@ SQL_DELETE_USER = "DELETE FROM users WHERE id = %s"
 
 # --- user queries ---
 
+def _accounts_with_email(cur, email: str) -> list[dict]:
+    # id and email of every account with this address, oldest first
+    cur.execute(SQL_LIST_ACCOUNTS_BY_EMAIL, (email,))
+    return [dict(row) for row in cur.fetchall() if same_email(row["email"], email)]
+
+
+def _list_accounts_with_email(email: str) -> list[dict]:
+    conn = get_conn()
+    try:
+        with conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                return _accounts_with_email(cur, email)
+    finally:
+        release_conn(conn)
+
+
 def create_user(nick: str, email: str, password_hash: str) -> dict:
-    # may raise psycopg2.errors.UniqueViolation if nick or email is taken
-    # router catches that and returns HTTP 409
+    # raises EmailTaken when the address has an account already, and may raise
+    # psycopg2.errors.UniqueViolation if nick or email is taken
+    # router catches both and returns HTTP 409
     # 'with conn:' commits on success or rolls back on exception so the
     # connection goes back to the pool clean
     conn = get_conn()
     try:
         with conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute(SQL_LOCK_SIGN_UP, (_SIGN_UP_LOCK_KEY,))
+                if _accounts_with_email(cur, email):
+                    raise EmailTaken()
                 cur.execute(SQL_INSERT_USER, (nick, email, password_hash))
                 return dict(cur.fetchone())
     finally:
@@ -134,17 +171,32 @@ def create_user(nick: str, email: str, password_hash: str) -> dict:
 
 
 def get_user_by_email(email: str) -> dict | None:
-    # used by /auth/login — returns full row including password_hash
-    # so the router can call verify_password()
+    # used by /auth/login and the email link endpoints — returns the full row
+    # including password_hash so the router can call verify_password().
+    # which account an address maps to: domain.emails.account_for_email
     conn = get_conn()
     try:
         with conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(SQL_GET_USER_BY_EMAIL, (email,))
+                account = account_for_email(_accounts_with_email(cur, email), email)
+                if account is None:
+                    return None
+                cur.execute(SQL_GET_LOGIN_USER, (account["id"],))
                 row = cur.fetchone()
                 return dict(row) if row else None
     finally:
         release_conn(conn)
+
+
+def is_oldest_account_with_email(user_id: int, email: str) -> bool:
+    # used by the admin check (routers/deps.py)
+    accounts = _list_accounts_with_email(email)
+    return bool(accounts) and accounts[0]["id"] == user_id
+
+
+def count_accounts_with_email(email: str) -> int:
+    # used before an admin account is deleted (routers/deps.py)
+    return len(_list_accounts_with_email(email))
 
 
 def get_user_by_id(user_id: int) -> dict | None:
