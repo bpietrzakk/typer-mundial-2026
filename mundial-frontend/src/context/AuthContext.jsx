@@ -2,7 +2,13 @@ import { useState, useEffect, useCallback } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import * as authApi from '../api/auth';
 import { isInvitePath } from '../utils/pendingInvite';
+import { loadAppScreens } from '../utils/appScreens';
 import { AuthContext, useAuth } from '../hooks/useAuth';
+
+// log-in and sign-up wait for the screens they open, so the button's spinner is
+// the only one. they are normally here long before, and a failure is left to
+// the screen itself
+const screensArrived = () => loadAppScreens().catch(() => {});
 
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
@@ -19,6 +25,7 @@ export function AuthProvider({ children }) {
 
   const login = useCallback(async (email, password) => {
     const u = await authApi.login(email, password);
+    await screensArrived();
     setUser(u);
     return u;
   }, []);
@@ -30,6 +37,7 @@ export function AuthProvider({ children }) {
     // success -> we're logged in; 401 -> must verify the email first.
     try {
       const me = await authApi.getMe();
+      await screensArrived();
       setUser(me);
       return { verified: true };
     } catch {

@@ -3,30 +3,32 @@ import { BrowserRouter, Navigate, Routes, Route, useLocation } from 'react-route
 import { AuthProvider } from './context/AuthContext';
 import { ToastProvider } from './context/ToastContext';
 import ErrorBoundary from './components/ErrorBoundary';
-import Navbar from './components/Navbar';
-import InstallPrompt from './components/InstallPrompt';
 import PageFallback from './components/PageFallback';
-import Matches from './pages/Matches';
-import MyPredictions from './pages/MyPredictions';
-import Ranking from './pages/Ranking';
-import League from './pages/League';
-import Settings from './pages/Settings';
-import Dashboard from './pages/Dashboard';
-import JoinByLink from './pages/JoinByLink';
-import NotFound from './pages/NotFound';
 import HomeRoute from './components/HomeRoute';
 import ProtectedPage from './components/ProtectedPage';
+// what a visitor without an account sees is in the first download
+import Landing from './pages/Landing';
+import Login from './pages/Login';
+import Register from './pages/Register';
+import NotFound from './pages/NotFound';
+import { appScreen } from './utils/appScreens';
 import { lazyPage } from './utils/lazyPage';
 
-// pages a logged in player rarely opens (or only once) load on demand,
-// the everyday ones stay in the main bundle
-const Login = lazyPage(() => import('./pages/Login'));
-const Register = lazyPage(() => import('./pages/Register'));
+// navbar and the player's main screens: one chunk, asked for at start (main.jsx)
+const AppLayout = appScreen('AppLayout');
+const Dashboard = appScreen('Dashboard');
+const Matches = appScreen('Matches');
+const MyPredictions = appScreen('MyPredictions');
+const League = appScreen('League');
+const Ranking = appScreen('Ranking');
+const Settings = appScreen('Settings');
+const JoinByLink = appScreen('JoinByLink');
+
+// rarely opened (or only once), each loads when opened
 const ForgotPassword = lazyPage(() => import('./pages/ForgotPassword'));
 const ResetPassword = lazyPage(() => import('./pages/ResetPassword'));
 const VerifyEmail = lazyPage(() => import('./pages/VerifyEmail'));
 const VerifyPending = lazyPage(() => import('./pages/VerifyPending'));
-const Landing = lazyPage(() => import('./pages/Landing'));
 const Welcome = lazyPage(() => import('./pages/Welcome'));
 const Rules = lazyPage(() => import('./pages/Rules'));
 const BonusPicks = lazyPage(() => import('./pages/BonusPicks'));
@@ -37,20 +39,6 @@ const Admin = lazyPage(() => import('./pages/Admin'));
 function CompetitionsRedirect() {
   const { search } = useLocation();
   return <Navigate to={`/matches${search}`} replace />;
-}
-
-// layout wrapper — navbar + page content for authenticated routes.
-// the navbar stays while a lazy page loads
-function AppLayout({ children }) {
-  return (
-    <div className="min-h-screen flex flex-col">
-      <Navbar />
-      <main className="flex-1">
-        <Suspense fallback={<PageFallback />}>{children}</Suspense>
-      </main>
-      <InstallPrompt />
-    </div>
-  );
 }
 
 export default function App() {

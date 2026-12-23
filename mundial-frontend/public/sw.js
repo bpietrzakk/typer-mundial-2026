@@ -55,7 +55,10 @@ function handleAsset(request) {
   return caches.match(request).then((cached) => {
     if (cached) return cached;
     return fetch(request).then((response) => {
-      if (response.ok) {
+      // a server may answer a missing build file with the app page. never keep
+      // that: cache-first would hand out the HTML as this script from then on
+      const isHtml = (response.headers.get('content-type') || '').includes('text/html');
+      if (response.ok && !isHtml) {
         const copy = response.clone();
         caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
       }
