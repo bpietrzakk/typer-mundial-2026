@@ -2,7 +2,7 @@
 # the rules are in domain/rate_limit.py, each router owns its stores
 
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException, status
 
@@ -47,15 +47,24 @@ def raise_if_locked(stores_and_keys: list[tuple[dict, object]], now: datetime) -
     )
 
 
+def reserve_attempts(
+    stores_and_keys: list[tuple[dict, object]], now: datetime,
+    window_seconds: int, max_attempts: int, lockout_seconds: int,
+) -> None:
+    # raise when any of them is locked, otherwise count the attempt for each as it
+    # starts, before the work is done
+    with _STEP_LOCK:
+        raise_if_locked(stores_and_keys, now)
+        for store, key in stores_and_keys:
+            count_attempt(store, key, now, window_seconds, max_attempts, lockout_seconds)
+
+
 def reserve_attempt(
     store: dict, key, now: datetime,
     window_seconds: int, max_attempts: int, lockout_seconds: int,
 ) -> None:
-    # raise when locked, otherwise count the attempt as it starts, before the
-    # work is done. release_attempt gives it back when it should not count
-    with _STEP_LOCK:
-        raise_if_locked([(store, key)], now)
-        count_attempt(store, key, now, window_seconds, max_attempts, lockout_seconds)
+    # the same for one key. release_attempt gives it back when it should not count
+    reserve_attempts([(store, key)], now, window_seconds, max_attempts, lockout_seconds)
 
 
 def release_attempt(store: dict, key, when: datetime, max_attempts: int) -> None:
@@ -63,3 +72,52 @@ def release_attempt(store: dict, key, when: datetime, max_attempts: int) -> None
         state = store.get(key)
         if state is not None:
             store[key] = withdraw_attempt(state, when, max_attempts)
+
+
+def reserve_unless_locked(
+    limits: list[tuple[dict, object, int, int, int]], now: datetime,
+    failures: dict, in_progress: dict, caller, window_seconds: int, ceiling: int,
+) -> datetime | None:
+    # limits: keys where an attempt is counted as it starts, each one is (store,
+    # key, window_seconds, max_attempts, lockout_seconds). the store of the caller
+    # holds failures only, together with the attempts still running they may fill
+    # up to ceiling. returns when to try again, or None after counting the attempt,
+    # then finish_attempt has to follow
+    with _STEP_LOCK:
+        until = locked_until([(failures, caller)] + [(store, key) for store, key, *_ in limits], now)
+        if until is not None:
+            return until
+        state = failures.get(caller, RateLimitState())
+        recent = sum((now - t).total_seconds() < window_seconds for t in state.attempts)
+        running = in_progress.get(caller, 0)
+        if recent + running >= ceiling:
+            return now + timedelta(seconds=window_seconds)
+        in_progress[caller] = running + 1
+        for store, key, *rules in limits:
+            count_attempt(store, key, now, *rules)
+        return None
+
+
+def finish_attempt(in_progress: dict, caller) -> None:
+    with _STEP_LOCK:
+        in_progress[caller] -= 1
+        if not in_progress[caller]:
+            del in_progress[caller]
+
+
+def add_attempt(
+    store: dict, key, now: datetime,
+    window_seconds: int, max_attempts: int, lockout_seconds: int,
+) -> None:
+    # count one attempt without looking for a lockout first
+    with _STEP_LOCK:
+        count_attempt(store, key, now, window_seconds, max_attempts, lockout_seconds)
+
+
+def keep_attempts(limits: list[tuple[dict, object, int, int, int]], now: datetime) -> None:
+    # count the attempt taken at now again if it was cleared in the meantime
+    with _STEP_LOCK:
+        for store, key, *rules in limits:
+            state = store.get(key)
+            if state is None or now not in state.attempts:
+                count_attempt(store, key, now, *rules)

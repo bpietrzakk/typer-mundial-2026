@@ -8,6 +8,9 @@ from datetime import datetime, timedelta
 MAX_ATTEMPTS = 5
 WINDOW_SECONDS = 60
 LOCKOUT_SECONDS = 15 * 60
+# failures plus logins still being checked, per IP. above MAX_ATTEMPTS because
+# friends on the same wifi may sign in at the same moment
+LOGIN_IP_CEILING = 20
 
 # Resend verification rate limits
 RESEND_MAX_ATTEMPTS = 3

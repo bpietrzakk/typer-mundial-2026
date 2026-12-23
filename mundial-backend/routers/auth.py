@@ -29,6 +29,7 @@ from domain.rate_limit import (
     LOGIN_EMAIL_LOCKOUT_SECONDS,
     LOGIN_EMAIL_MAX_ATTEMPTS,
     LOGIN_EMAIL_WINDOW_SECONDS,
+    LOGIN_IP_CEILING,
     MAX_ATTEMPTS,
     REGISTER_LOCKOUT_SECONDS,
     REGISTER_MAX_ATTEMPTS,
@@ -42,7 +43,15 @@ from domain.rate_limit import (
 )
 from routers.auth_cookie import clear_auth_cookie, issue_auth_cookie
 from routers.deps import ensure_account_can_be_deleted, get_current_user, is_admin
-from routers.limits import count_attempt, locked_until, raise_if_locked
+from routers.limits import (
+    add_attempt,
+    finish_attempt,
+    keep_attempts,
+    release_attempt,
+    reserve_attempt,
+    reserve_attempts,
+    reserve_unless_locked,
+)
 from schemas.models import (
     ChangeNickRequest,
     ChangePasswordRequest,
@@ -78,6 +87,7 @@ _EMAIL_TAKEN_MSG = "Użytkownik z tym adresem email już istnieje"
 # workers / instances. tests reset them via reset_rate_limits()
 _LOGIN_RATE_LIMIT: dict[str, RateLimitState] = {}         # failed logins per IP
 _LOGIN_EMAIL_RATE_LIMIT: dict[str, RateLimitState] = {}   # failed logins per email
+_LOGIN_IN_PROGRESS: dict[str, int] = {}                   # per IP, being checked
 _REGISTER_RATE_LIMIT: dict[str, RateLimitState] = {}      # sign-ups per IP
 _RESEND_RATE_LIMIT: dict[str, RateLimitState] = {}                 # per IP
 _RESEND_EMAIL_RATE_LIMIT: dict[str, RateLimitState] = {}           # per email
@@ -94,7 +104,7 @@ def reset_rate_limits() -> None:
     for store in (
         _LOGIN_RATE_LIMIT, _LOGIN_EMAIL_RATE_LIMIT, _REGISTER_RATE_LIMIT,
         _RESEND_RATE_LIMIT, _RESEND_EMAIL_RATE_LIMIT,
-        _FORGOT_PASSWORD_RATE_LIMIT, _FORGOT_PASSWORD_EMAIL_RATE_LIMIT,
+        _FORGOT_PASSWORD_RATE_LIMIT, _FORGOT_PASSWORD_EMAIL_RATE_LIMIT, _LOGIN_IN_PROGRESS,
     ):
         store.clear()
 
@@ -142,8 +152,7 @@ def register(body: RegisterRequest, request: Request, response: Response) -> dic
     # every sign-up attempt counts against the IP (stops bulk account creation)
     ip = _client_ip(request)
     now = datetime.now(timezone.utc)
-    raise_if_locked([(_REGISTER_RATE_LIMIT, ip)], now)
-    count_attempt(
+    reserve_attempt(
         _REGISTER_RATE_LIMIT, ip, now,
         REGISTER_WINDOW_SECONDS, REGISTER_MAX_ATTEMPTS, REGISTER_LOCKOUT_SECONDS,
     )
@@ -188,13 +197,11 @@ def resend_verification(body: ResendVerificationRequest, request: Request) -> No
     now = datetime.now(timezone.utc)
     # per IP and per email, like forgot-password: the lock applies to any
     # address, so it reveals nothing about accounts
-    raise_if_locked([(_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)], now)
-    # count the attempt before doing work
-    for store, key in ((_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)):
-        count_attempt(
-            store, key, now,
-            RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
-        )
+    # the attempt is counted as it starts, before any work
+    reserve_attempts(
+        [(_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)], now,
+        RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
+    )
 
     # always 204 — never reveal whether the email exists or is already verified.
     # only sends a new link for an existing, still-unverified account
@@ -224,15 +231,11 @@ def forgot_password(body: ForgotPasswordRequest, request: Request) -> None:
     now = datetime.now(timezone.utc)
     # per IP and per email, so nobody can flood one inbox from many IPs.
     # the lock applies to any address, so it reveals nothing about accounts
-    raise_if_locked(
+    # the attempt is counted as it starts, before any work
+    reserve_attempts(
         [(_FORGOT_PASSWORD_RATE_LIMIT, ip), (_FORGOT_PASSWORD_EMAIL_RATE_LIMIT, email_key)], now,
+        RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
     )
-    # count the attempt before doing work
-    for store, key in ((_FORGOT_PASSWORD_RATE_LIMIT, ip), (_FORGOT_PASSWORD_EMAIL_RATE_LIMIT, email_key)):
-        count_attempt(
-            store, key, now,
-            RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
-        )
 
     # always return 204 — never reveal whether the email exists (no enumeration)
     user = get_user_by_email(body.email)
@@ -268,7 +271,17 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
     ip = _client_ip(request)
     email_key = body.email.lower()
     now = datetime.now(timezone.utc)
-    until = locked_until([(_LOGIN_RATE_LIMIT, ip), (_LOGIN_EMAIL_RATE_LIMIT, email_key)], now)
+    limits = [
+        (
+            _LOGIN_EMAIL_RATE_LIMIT, email_key,
+            LOGIN_EMAIL_WINDOW_SECONDS, LOGIN_EMAIL_MAX_ATTEMPTS, LOGIN_EMAIL_LOCKOUT_SECONDS,
+        ),
+    ]
+    # attempts still being checked take up room too: the email limit counts them
+    # like failures, the IP has more room for them (LOGIN_IP_CEILING)
+    until = reserve_unless_locked(
+        limits, now, _LOGIN_RATE_LIMIT, _LOGIN_IN_PROGRESS, ip, WINDOW_SECONDS, LOGIN_IP_CEILING,
+    )
     if until is not None:
         delta = until - now
         minutes = int(delta.total_seconds() // 60)
@@ -279,19 +292,27 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
             detail=f"Zbyt wiele prób logowania, spróbuj ponownie za {time_str}",
         )
 
-    user = get_user_by_email(body.email)
-    # same message and about the same time for unknown email and wrong
-    # password — an unknown email still runs one argon2 verify (no enumeration)
-    password_ok = verify_password(
-        body.password, user["password_hash"] if user else dummy_password_hash(),
-    )
-    if user is None or not password_ok:
-        # count the failure against this IP and this email (may trigger a lockout)
-        count_attempt(_LOGIN_RATE_LIMIT, ip, now, WINDOW_SECONDS, MAX_ATTEMPTS, LOCKOUT_SECONDS)
-        count_attempt(
-            _LOGIN_EMAIL_RATE_LIMIT, email_key, now,
-            LOGIN_EMAIL_WINDOW_SECONDS, LOGIN_EMAIL_MAX_ATTEMPTS, LOGIN_EMAIL_LOCKOUT_SECONDS,
+    try:
+        user = get_user_by_email(body.email)
+        # same message and about the same time for unknown email and wrong
+        # password — an unknown email still runs one argon2 verify (no enumeration)
+        password_ok = verify_password(
+            body.password, user["password_hash"] if user else dummy_password_hash(),
         )
+        failed = user is None or not password_ok
+        if failed:
+            # the failure stays counted, also when a successful login cleared it meanwhile
+            keep_attempts(limits, now)
+            add_attempt(_LOGIN_RATE_LIMIT, ip, now, WINDOW_SECONDS, MAX_ATTEMPTS, LOCKOUT_SECONDS)
+    except BaseException:
+        # the password was never judged, so the attempt does not count
+        for store, key, _, max_attempts, _ in limits:
+            release_attempt(store, key, now, max_attempts)
+        raise
+    finally:
+        # after a failure is recorded, so it is never left out of the count
+        finish_attempt(_LOGIN_IN_PROGRESS, ip)
+    if failed:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Niepoprawny email lub hasło",
