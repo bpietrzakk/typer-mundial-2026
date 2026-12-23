@@ -127,8 +127,17 @@ class CrestCache:
             self._write_file(data_path, image[0])
         except OSError:
             logger.warning("crest cache: could not write %s", data_path, exc_info=True)
+            self._drop_lone_type(data_path, type_path)
             return 0
         return len(image[0]) + len(content_type)
+
+    def _drop_lone_type(self, data_path: Path, type_path: Path) -> None:
+        # a type file without its image is not an entry and would not be counted
+        try:
+            if not data_path.exists():
+                type_path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("crest cache: could not remove %s", type_path, exc_info=True)
 
     def _write_file(self, path: Path, content: bytes) -> None:
         # written next to the target and renamed, so readers see all of it or nothing.

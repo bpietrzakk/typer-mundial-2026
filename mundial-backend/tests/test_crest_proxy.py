@@ -127,6 +127,31 @@ def test_cache_files_appear_complete_or_not_at_all(tmp_path, monkeypatch):
     assert sorted(path.suffix for path in tmp_path.iterdir()) == [".img", ".type"]
 
 
+def test_no_type_file_is_left_when_the_image_cannot_be_written(tmp_path, monkeypatch):
+    real_replace = os.replace
+
+    def replace(source, target):
+        if Path(target).suffix == ".img":
+            raise OSError("disk full")
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert CrestCache(tmp_path, transport=png_transport([])).get(PL) == (PNG, "image/png")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failed_rewrite_keeps_the_entry_that_is_complete(tmp_path, monkeypatch):
+    cache = CrestCache(tmp_path, transport=png_transport([]))
+    cache.get(PL)
+
+    def replace(source, target):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", replace)
+    assert cache._write_disk(crest_cache_key(PL), (PNG, "image/png")) == 0
+    assert sorted(path.suffix for path in tmp_path.iterdir()) == [".img", ".type"]
+
+
 def test_entry_without_a_content_type_is_fetched_again(tmp_path):
     (tmp_path / f"{crest_cache_key(PL)}.img").write_bytes(PNG)
     (tmp_path / f"{crest_cache_key(PL)}.type").write_text("")
