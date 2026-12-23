@@ -45,6 +45,7 @@ from routers.auth_cookie import clear_auth_cookie, issue_auth_cookie
 from routers.deps import ensure_account_can_be_deleted, get_current_user, is_admin
 from routers.limits import (
     add_attempt,
+    clear_attempts,
     finish_attempt,
     keep_attempts,
     release_attempt,
@@ -319,8 +320,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
         )
 
     # successful login clears the counters for this IP and email
-    _LOGIN_RATE_LIMIT.pop(ip, None)
-    _LOGIN_EMAIL_RATE_LIMIT.pop(email_key, None)
+    clear_attempts([(_LOGIN_RATE_LIMIT, ip), (_LOGIN_EMAIL_RATE_LIMIT, email_key)])
 
     # credentials are valid — block unverified accounts when required
     if _require_verified() and not user["email_verified"]:

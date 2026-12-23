@@ -167,6 +167,15 @@ def test_create_league_too_short_returns_422(monkeypatch):
     assert resp.status_code == 422
 
 
+def test_create_league_name_with_a_nul_character_returns_422(monkeypatch):
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: USER)
+    seen = []
+    monkeypatch.setattr(leagues_module, "create_league", lambda name, owner_id: seen.append(name))
+    resp = client.post("/leagues", json={"name": "Biu\x00ro"}, cookies=_cookie_for(USER))
+    assert resp.status_code == 422
+    assert seen == []
+
+
 # --- POST /leagues/join ---
 
 def test_join_league_returns_200_with_full_member_list(monkeypatch):

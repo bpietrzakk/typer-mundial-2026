@@ -43,7 +43,7 @@ class ResetPasswordRequest(BaseModel):
 
 
 class ChangeNickRequest(BaseModel):
-    nick: str = Field(min_length=2, max_length=32)
+    nick: str = Field(min_length=2, max_length=32, pattern=_NO_NUL)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -185,7 +185,7 @@ class RankingEntry(BaseModel):
 # --- private leagues ---
 
 class CreateLeagueRequest(BaseModel):
-    name: str = Field(min_length=2, max_length=64)
+    name: str = Field(min_length=2, max_length=64, pattern=_NO_NUL)
     # deprecated, ignored: every league ranks by its coupons (docs/decisions.md #014)
     ranking_mode: Literal["scope", "coupon"] | None = None
     # left out = database default (10)
@@ -366,7 +366,7 @@ class LeagueBonusQuestionRequest(BaseModel):
     points: int = Field(strict=True)
     deadline_at: datetime
     # team_pick only: own question text + how many correct teams (1..10)
-    title: str | None = Field(default=None, max_length=500)
+    title: str | None = Field(default=None, max_length=500, pattern=_NO_NUL)
     answers_count: int = Field(default=1, strict=True)
 
 

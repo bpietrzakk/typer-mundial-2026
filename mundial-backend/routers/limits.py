@@ -114,6 +114,13 @@ def add_attempt(
         count_attempt(store, key, now, window_seconds, max_attempts, lockout_seconds)
 
 
+def clear_attempts(stores_and_keys: list[tuple[dict, object]]) -> None:
+    # forget the counted attempts of these keys, under the same step lock as the checks
+    with _STEP_LOCK:
+        for store, key in stores_and_keys:
+            store.pop(key, None)
+
+
 def keep_attempts(limits: list[tuple[dict, object, int, int, int]], now: datetime) -> None:
     # count the attempt taken at now again if it was cleared in the meantime
     with _STEP_LOCK:

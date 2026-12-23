@@ -862,3 +862,27 @@ def test_register_nick_with_a_nul_character_returns_422(monkeypatch):
     )
     assert resp.status_code == 422
     assert seen == []
+
+
+def test_profile_nick_with_a_nul_character_returns_422(monkeypatch):
+    seen = []
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: dict(FAKE_USER))
+    monkeypatch.setattr(auth_module, "update_nick", lambda *a: seen.append(a))
+    token = create_access_token(user_id=1, nick="bartek", secret=SECRET, expires_days=7)
+    resp = client.patch("/auth/profile", json={"nick": "bar\x00tek"}, cookies={"access_token": token})
+    assert resp.status_code == 422
+    assert seen == []
+
+
+def test_failures_older_than_the_window_do_not_fill_the_ip_ceiling(monkeypatch):
+    from domain.rate_limit import LOGIN_IP_CEILING, RateLimitState
+
+    # 20 failures from one address, each more than a minute old and alone in its
+    # window. only failures from the last 60 seconds fill the ceiling, so the next
+    # login gets its normal answer (401), not a 429
+    now = datetime.now(timezone.utc)
+    old = [now - timedelta(seconds=70 * (i + 1)) for i in range(LOGIN_IP_CEILING)]
+    auth_module._LOGIN_RATE_LIMIT["8.8.8.8"] = RateLimitState(attempts=old)
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: None)
+
+    assert _fail_login(email="new@example.com", xff="8.8.8.8").status_code == 401
