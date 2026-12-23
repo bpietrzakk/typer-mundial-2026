@@ -20,6 +20,11 @@ LOGIN_EMAIL_MAX_ATTEMPTS = 10
 LOGIN_EMAIL_WINDOW_SECONDS = 15 * 60
 LOGIN_EMAIL_LOCKOUT_SECONDS = 15 * 60
 
+# wrong league codes per signed-in player. a typo or two is normal, ten are not
+JOIN_MAX_ATTEMPTS = 10
+JOIN_WINDOW_SECONDS = 15 * 60
+JOIN_LOCKOUT_SECONDS = 15 * 60
+
 # new accounts per IP. generous, friends often sign up on the same wifi
 REGISTER_MAX_ATTEMPTS = 10
 REGISTER_WINDOW_SECONDS = 3600
@@ -59,6 +64,16 @@ def record_attempt(
         locked_until = now + timedelta(seconds=lockout_seconds)
 
     return RateLimitState(attempts=recent, locked_until=locked_until)
+
+
+def withdraw_attempt(state: RateLimitState, when: datetime, max_attempts: int) -> RateLimitState:
+    # take back one attempt counted in advance, the lockout goes with it when
+    # too few are left
+    attempts = list(state.attempts)
+    if when in attempts:
+        attempts.remove(when)
+    locked_until = state.locked_until if len(attempts) >= max_attempts else None
+    return RateLimitState(attempts=attempts, locked_until=locked_until)
 
 
 def record_failure(state: RateLimitState, now: datetime) -> RateLimitState:

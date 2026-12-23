@@ -28,12 +28,13 @@ def _fresh_scheduler_cache():
 
 
 @pytest.fixture(autouse=True)
-def _fresh_auth_rate_limits():
-    # in-memory rate limits (login, register, forgot-password) are per process,
-    # every test starts with clean counters
-    auth = sys.modules.get("routers.auth")
-    if auth is not None:
-        auth.reset_rate_limits()
+def _fresh_rate_limits():
+    # in-memory rate limits (login, register, forgot-password, league join) are
+    # per process, every test starts with clean counters
+    for name in ("routers.auth", "routers.leagues"):
+        module = sys.modules.get(name)
+        if module is not None:
+            module.reset_rate_limits()
     yield
 
 

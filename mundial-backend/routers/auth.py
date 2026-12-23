@@ -39,12 +39,10 @@ from domain.rate_limit import (
     WINDOW_SECONDS,
     RateLimitState,
     client_ip_from_forwarded,
-    is_locked,
-    is_stale,
-    record_attempt,
 )
 from routers.auth_cookie import clear_auth_cookie, issue_auth_cookie
 from routers.deps import ensure_account_can_be_deleted, get_current_user, is_admin
+from routers.limits import count_attempt, locked_until, raise_if_locked
 from schemas.models import (
     ChangeNickRequest,
     ChangePasswordRequest,
@@ -116,40 +114,6 @@ def _client_ip(request: Request) -> str:
     return client_ip_from_forwarded(forwarded, peer, hops)
 
 
-def _count_attempt(
-    store: dict[str, RateLimitState], key: str, now: datetime,
-    window_seconds: int, max_attempts: int, lockout_seconds: int,
-) -> None:
-    # count one attempt for this key, then forget keys nobody used for a while
-    state = store.get(key, RateLimitState())
-    store[key] = record_attempt(state, now, window_seconds, max_attempts, lockout_seconds)
-    for stale_key in [k for k, st in store.items() if is_stale(st, now, window_seconds)]:
-        del store[stale_key]
-
-
-def _locked_until(stores_and_keys: list[tuple[dict, str]], now: datetime) -> datetime | None:
-    # latest lockout among the given keys, None when none of them is locked
-    until = None
-    for store, key in stores_and_keys:
-        state = store.get(key)
-        if state is not None and is_locked(state, now):
-            until = max(until, state.locked_until) if until else state.locked_until
-    return until
-
-
-def _raise_if_locked(stores_and_keys: list[tuple[dict, str]], now: datetime) -> None:
-    until = _locked_until(stores_and_keys, now)
-    if until is None:
-        return
-    delta = until - now
-    minutes = int(delta.total_seconds() // 60)
-    time_str = f"{minutes} min" if minutes > 0 else f"{int(delta.total_seconds())} s"
-    raise HTTPException(
-        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail=f"Zbyt wiele prób, spróbuj ponownie za {time_str}",
-    )
-
-
 def _require_verified() -> bool:
     # read at request time so tests can flip it per-test.
     # off in dev (sandbox emails only reach the account owner); turn on in prod
@@ -178,8 +142,8 @@ def register(body: RegisterRequest, request: Request, response: Response) -> dic
     # every sign-up attempt counts against the IP (stops bulk account creation)
     ip = _client_ip(request)
     now = datetime.now(timezone.utc)
-    _raise_if_locked([(_REGISTER_RATE_LIMIT, ip)], now)
-    _count_attempt(
+    raise_if_locked([(_REGISTER_RATE_LIMIT, ip)], now)
+    count_attempt(
         _REGISTER_RATE_LIMIT, ip, now,
         REGISTER_WINDOW_SECONDS, REGISTER_MAX_ATTEMPTS, REGISTER_LOCKOUT_SECONDS,
     )
@@ -224,10 +188,10 @@ def resend_verification(body: ResendVerificationRequest, request: Request) -> No
     now = datetime.now(timezone.utc)
     # per IP and per email, like forgot-password: the lock applies to any
     # address, so it reveals nothing about accounts
-    _raise_if_locked([(_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)], now)
+    raise_if_locked([(_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)], now)
     # count the attempt before doing work
     for store, key in ((_RESEND_RATE_LIMIT, ip), (_RESEND_EMAIL_RATE_LIMIT, email_key)):
-        _count_attempt(
+        count_attempt(
             store, key, now,
             RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
         )
@@ -260,12 +224,12 @@ def forgot_password(body: ForgotPasswordRequest, request: Request) -> None:
     now = datetime.now(timezone.utc)
     # per IP and per email, so nobody can flood one inbox from many IPs.
     # the lock applies to any address, so it reveals nothing about accounts
-    _raise_if_locked(
+    raise_if_locked(
         [(_FORGOT_PASSWORD_RATE_LIMIT, ip), (_FORGOT_PASSWORD_EMAIL_RATE_LIMIT, email_key)], now,
     )
     # count the attempt before doing work
     for store, key in ((_FORGOT_PASSWORD_RATE_LIMIT, ip), (_FORGOT_PASSWORD_EMAIL_RATE_LIMIT, email_key)):
-        _count_attempt(
+        count_attempt(
             store, key, now,
             RESEND_WINDOW_SECONDS, RESEND_MAX_ATTEMPTS, RESEND_LOCKOUT_SECONDS,
         )
@@ -304,7 +268,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
     ip = _client_ip(request)
     email_key = body.email.lower()
     now = datetime.now(timezone.utc)
-    until = _locked_until([(_LOGIN_RATE_LIMIT, ip), (_LOGIN_EMAIL_RATE_LIMIT, email_key)], now)
+    until = locked_until([(_LOGIN_RATE_LIMIT, ip), (_LOGIN_EMAIL_RATE_LIMIT, email_key)], now)
     if until is not None:
         delta = until - now
         minutes = int(delta.total_seconds() // 60)
@@ -323,8 +287,8 @@ def login(body: LoginRequest, request: Request, response: Response) -> dict:
     )
     if user is None or not password_ok:
         # count the failure against this IP and this email (may trigger a lockout)
-        _count_attempt(_LOGIN_RATE_LIMIT, ip, now, WINDOW_SECONDS, MAX_ATTEMPTS, LOCKOUT_SECONDS)
-        _count_attempt(
+        count_attempt(_LOGIN_RATE_LIMIT, ip, now, WINDOW_SECONDS, MAX_ATTEMPTS, LOCKOUT_SECONDS)
+        count_attempt(
             _LOGIN_EMAIL_RATE_LIMIT, email_key, now,
             LOGIN_EMAIL_WINDOW_SECONDS, LOGIN_EMAIL_MAX_ATTEMPTS, LOGIN_EMAIL_LOCKOUT_SECONDS,
         )

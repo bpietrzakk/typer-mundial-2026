@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 
 from db.queries import (
@@ -31,7 +33,14 @@ from db.queries.ranking import get_league_season_ranking
 from domain.joker import joker_multiplier, with_league_points
 from domain.league_badges import member_streaks, season_badges
 from domain.ranking import sort_ranking
+from domain.rate_limit import (
+    JOIN_LOCKOUT_SECONDS,
+    JOIN_MAX_ATTEMPTS,
+    JOIN_WINDOW_SECONDS,
+    RateLimitState,
+)
 from routers.deps import get_current_user
+from routers.limits import release_attempt, reserve_attempt
 from schemas.models import (
     CreateLeagueRequest,
     LeagueBadgesResponse,
@@ -50,6 +59,13 @@ from services.live_points import add_live_ranking
 
 
 router = APIRouter(prefix="/leagues", tags=["leagues"])
+
+_JOIN_RATE_LIMIT: dict[int, RateLimitState] = {}  # wrong codes per user id
+
+
+def reset_rate_limits() -> None:
+    # used by tests so attempts don't leak between them
+    _JOIN_RATE_LIMIT.clear()
 
 
 def _league_to_response(league: dict, members: list[dict]) -> dict:
@@ -118,9 +134,17 @@ def join_existing_league(
     body: JoinLeagueRequest,
     current_user: dict = Depends(get_current_user),
 ) -> dict:
+    # per signed-in user, never per address: only codes that match no league count
+    now = datetime.now(timezone.utc)
+    reserve_attempt(
+        _JOIN_RATE_LIMIT, current_user["id"], now,
+        JOIN_WINDOW_SECONDS, JOIN_MAX_ATTEMPTS, JOIN_LOCKOUT_SECONDS,
+    )
+    wrong_code = False
     try:
         league = join_league(body.join_code, current_user["id"])
     except LeagueNotFound:
+        wrong_code = True
         # uniform "wrong code" message — don't confirm whether the code exists
         # at all. that helps stop someone from brute-forcing codes by
         # observing different error shapes.
@@ -133,6 +157,9 @@ def join_existing_league(
             status_code=status.HTTP_409_CONFLICT,
             detail="Już należysz do tej ligi",
         )
+    finally:
+        if not wrong_code:
+            release_attempt(_JOIN_RATE_LIMIT, current_user["id"], now, JOIN_MAX_ATTEMPTS)
     detail = get_league_with_owner(league["id"])
     members = list_league_members(league["id"])
     return _league_to_response(detail, members)
