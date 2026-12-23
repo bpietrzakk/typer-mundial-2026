@@ -5,6 +5,7 @@ import os
 os.environ.setdefault("JWT_SECRET", "test-secret-string-at-least-32-chars-long")
 os.environ.setdefault("JWT_EXPIRE_DAYS", "7")
 
+import jwt  # noqa: E402
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -292,6 +293,106 @@ def test_resend_verification_is_limited_per_mailbox(monkeypatch):
     assert len(sent) == len(spellings)
     # another mailbox is not affected
     assert resend("c@example.com", "4.4.4.4").status_code == 204
+
+
+# --- maximum session age: sliding renewal stops this long after sign-in ---
+
+def _token(signed_in_days_ago: float, issued_days_ago: float = 0) -> str:
+    now = datetime.now(timezone.utc)
+    return create_access_token(
+        user_id=1, nick="bartek", secret=SECRET, expires_days=7,
+        now=now - timedelta(days=issued_days_ago),
+        signed_in_at=int((now - timedelta(days=signed_in_days_ago)).timestamp()),
+    )
+
+
+def _token_without_sign_in_time(issued_days_ago: float) -> str:
+    # the shape of every cookie handed out before this limit existed
+    issued = datetime.now(timezone.utc) - timedelta(days=issued_days_ago)
+    payload = {
+        "sub": "1", "nick": "bartek",
+        "iat": int(issued.timestamp()), "exp": int((issued + timedelta(days=400)).timestamp()),
+    }
+    return jwt.encode(payload, SECRET, algorithm="HS256")
+
+
+def _renewed_claims(resp) -> dict:
+    # the last Set-Cookie wins in the browser
+    cookie = resp.headers.get_list("set-cookie")[-1]
+    return decode_access_token(cookie.split("access_token=")[1].split(";")[0], SECRET)
+
+
+@pytest.fixture
+def signed_in(monkeypatch):
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: dict(FAKE_USER))
+    monkeypatch.delenv("SESSION_MAX_AGE_DAYS", raising=False)
+
+
+@pytest.mark.parametrize("days, expected", [(179, 200), (181, 401)])
+def test_session_lasts_180_days_from_sign_in(signed_in, days, expected):
+    resp = client.get("/auth/me", cookies={"access_token": _token(signed_in_days_ago=days)})
+    assert resp.status_code == expected
+
+
+def test_max_session_age_can_be_changed_by_env(signed_in, monkeypatch):
+    monkeypatch.setenv("SESSION_MAX_AGE_DAYS", "10")
+    resp = client.get("/auth/me", cookies={"access_token": _token(signed_in_days_ago=11)})
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "Sesja wygasła, zaloguj się ponownie"
+
+
+@pytest.mark.parametrize("method, path, body", [
+    ("get", "/auth/me", None),
+    ("post", "/auth/refresh", None),
+    ("patch", "/auth/profile", {"nick": "nowy"}),
+])
+def test_renewal_keeps_the_sign_in_time(signed_in, monkeypatch, method, path, body):
+    monkeypatch.setattr(auth_module, "update_nick", lambda uid, nick: {**FAKE_USER, "nick": nick})
+    token = _token(signed_in_days_ago=100, issued_days_ago=2)
+    signed_in_at = decode_access_token(token, SECRET)["auth_time"]
+
+    resp = client.request(method, path, json=body, cookies={"access_token": token})
+
+    assert resp.status_code == 200
+    for cookie in resp.headers.get_list("set-cookie"):
+        renewed = cookie.split("access_token=")[1].split(";")[0]
+        assert decode_access_token(renewed, SECRET)["auth_time"] == signed_in_at
+
+
+@pytest.mark.parametrize("max_age_days", [None, "1"])
+def test_existing_session_stays_signed_in_and_starts_counting_at_renewal(signed_in, monkeypatch, max_age_days):
+    if max_age_days:
+        monkeypatch.setenv("SESSION_MAX_AGE_DAYS", max_age_days)
+    token = _token_without_sign_in_time(issued_days_ago=300)
+
+    resp = client.get("/auth/me", cookies={"access_token": token})
+
+    assert resp.status_code == 200
+    assert _renewed_claims(resp)["auth_time"] == pytest.approx(datetime.now(timezone.utc).timestamp(), abs=5)
+
+
+def test_signing_in_starts_a_new_session(monkeypatch):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: {**FAKE_USER, "password_hash": "h"})
+    monkeypatch.setattr(auth_module, "verify_password", lambda p, h: True)
+
+    resp = client.post("/auth/login", json={"email": "b@example.com", "password": "ok"})
+
+    assert _renewed_claims(resp)["auth_time"] == pytest.approx(datetime.now(timezone.utc).timestamp(), abs=5)
+
+
+def test_changing_the_password_counts_as_signing_in_again(signed_in, monkeypatch):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: {**FAKE_USER, "password_hash": "h"})
+    monkeypatch.setattr(auth_module, "verify_password", lambda p, h: True)
+    monkeypatch.setattr(auth_module, "change_password", lambda *a: None)
+
+    resp = client.post(
+        "/auth/change-password",
+        json={"current_password": "old-password", "new_password": "new-password-123"},
+        cookies={"access_token": _token(signed_in_days_ago=100)},
+    )
+
+    assert resp.status_code == 204
+    assert _renewed_claims(resp)["auth_time"] == pytest.approx(datetime.now(timezone.utc).timestamp(), abs=5)
 
 
 # --- login gate when REQUIRE_VERIFIED_EMAIL=true ---

@@ -372,7 +372,7 @@ def refresh(
     # we just sign a fresh one so the user's session does not expire.
     # get_current_user already renews day-old tokens on any request, this
     # endpoint stays for explicit refreshes
-    issue_auth_cookie(response, current_user["id"], current_user["nick"])
+    issue_auth_cookie(response, current_user["id"], current_user["nick"], current_user["signed_in_at"])
     return current_user
 
 
@@ -391,7 +391,7 @@ def change_nick(
         )
     updated["is_admin"] = is_admin(updated)
     # re-issue cookie so the nick in the JWT matches the new one
-    issue_auth_cookie(response, updated["id"], updated["nick"])
+    issue_auth_cookie(response, updated["id"], updated["nick"], current_user["signed_in_at"])
     return updated
 
 
@@ -408,7 +408,8 @@ def change_password_endpoint(
             detail="Obecne hasło jest nieprawidłowe",
         )
     # every token signed before now stops working (other devices get logged out),
-    # this device gets a fresh cookie so the user stays logged in here
+    # this device gets a fresh cookie so the user stays logged in here. the
+    # password was just typed in, so this counts as signing in again
     change_password(current_user["id"], hash_password(body.new_password), datetime.now(timezone.utc))
     issue_auth_cookie(response, current_user["id"], current_user["nick"])
 

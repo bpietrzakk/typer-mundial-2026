@@ -38,10 +38,11 @@ def set_auth_cookie(response: Response, token: str, expires_days: int) -> None:
     )
 
 
-def issue_auth_cookie(response: Response, user_id: int, nick: str) -> None:
-    # sign a fresh token and put it in the cookie
+def issue_auth_cookie(response: Response, user_id: int, nick: str, signed_in_at: int | None = None) -> None:
+    # sign a fresh token and put it in the cookie.
+    # renewals pass signed_in_at on, without it a new session starts now
     secret, days = read_jwt_config()
-    token = create_access_token(user_id, nick, secret, days)
+    token = create_access_token(user_id, nick, secret, days, signed_in_at=signed_in_at)
     set_auth_cookie(response, token, days)
 
 

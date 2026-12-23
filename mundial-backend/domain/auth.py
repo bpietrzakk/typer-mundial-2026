@@ -20,6 +20,9 @@ MIN_JWT_SECRET_LENGTH = 32
 # on the next authenticated request, so active users never get logged out
 SESSION_RENEW_AFTER = timedelta(hours=24)
 
+# a session ends this long after sign-in, however often it was renewed
+DEFAULT_SESSION_MAX_AGE_DAYS = 180
+
 
 def jwt_secret_problem(secret: str | None) -> str | None:
     # checked once at startup; returns what is wrong or None when the secret is fine
@@ -55,14 +58,18 @@ def verify_password(plain: str, hashed: str) -> bool:
 
 def create_access_token(
     user_id: int, nick: str, secret: str, expires_days: int, now: datetime | None = None,
+    signed_in_at: int | None = None,
 ) -> str:
     # 'sub' is the user id as string per JWT spec
-    # 'exp' and 'iat' are unix seconds (UTC). now is only passed by tests
+    # 'exp' and 'iat' are unix seconds (UTC). now is only passed by tests.
+    # 'auth_time' is when the user signed in: a renewal passes the old value on,
+    # left out = the session starts now
     now = now or datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "nick": nick,
         "iat": int(now.timestamp()),
+        "auth_time": int(now.timestamp()) if signed_in_at is None else signed_in_at,
         "exp": int((now + timedelta(days=expires_days)).timestamp()),
     }
     return jwt.encode(payload, secret, algorithm=_JWT_ALG)
@@ -85,6 +92,23 @@ def should_renew_token(
     if issued_at is None:
         return True
     return now.timestamp() - issued_at >= renew_after.total_seconds()
+
+
+def session_max_age_days(raw: str | None) -> int:
+    # SESSION_MAX_AGE_DAYS. left out, empty or not a positive whole number = the default
+    try:
+        days = int(raw or "")
+    except ValueError:
+        return DEFAULT_SESSION_MAX_AGE_DAYS
+    return days if days > 0 else DEFAULT_SESSION_MAX_AGE_DAYS
+
+
+def is_session_too_old(signed_in_at: int | None, now: datetime, max_age_days: int) -> bool:
+    # None = a cookie from before sign-in times were stored. nobody gets logged out
+    # for that: its count starts at the next renewal
+    if signed_in_at is None:
+        return False
+    return now.timestamp() - signed_in_at >= max_age_days * 24 * 3600
 
 
 def is_token_revoked(issued_at: int | None, password_changed_at: datetime | None) -> bool:

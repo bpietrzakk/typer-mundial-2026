@@ -4,7 +4,13 @@ from datetime import datetime, timezone
 from fastapi import Cookie, Depends, HTTPException, Response, status
 
 from db.queries import count_accounts_with_email, get_user_by_id, is_oldest_account_with_email
-from domain.auth import decode_access_token, is_token_revoked, should_renew_token
+from domain.auth import (
+    decode_access_token,
+    is_session_too_old,
+    is_token_revoked,
+    session_max_age_days,
+    should_renew_token,
+)
 from routers.auth_cookie import issue_auth_cookie
 
 
@@ -71,10 +77,21 @@ def get_current_user(
             detail="Sesja wygasła, zaloguj się ponownie",
         )
 
+    # renewal does not go on forever: the session ends a set time after sign-in
+    now = datetime.now(timezone.utc)
+    signed_in_at = payload.get("auth_time")
+    if is_session_too_old(signed_in_at, now, session_max_age_days(os.getenv("SESSION_MAX_AGE_DAYS"))):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Sesja wygasła, zaloguj się ponownie",
+        )
+
     # sliding session: a token older than a day gets a fresh cookie, so people
-    # who open the app at least once a week never get logged out
-    if should_renew_token(payload.get("iat"), datetime.now(timezone.utc)):
-        issue_auth_cookie(response, user["id"], user["nick"])
+    # who open the app at least once a week stay logged in until the maximum age
+    if should_renew_token(payload.get("iat"), now):
+        issue_auth_cookie(response, user["id"], user["nick"], signed_in_at)
+    # for the routes that re-issue the cookie themselves
+    user["signed_in_at"] = signed_in_at
 
     # stamp admin flag so /auth/me and every protected route can expose it
     user["is_admin"] = is_admin(user)

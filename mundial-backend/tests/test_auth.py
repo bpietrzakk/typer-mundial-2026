@@ -1,12 +1,16 @@
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from domain.auth import (
     create_access_token,
     decode_access_token,
     generate_token,
     hash_password,
     hash_token,
+    is_session_too_old,
     is_token_revoked,
+    session_max_age_days,
     should_renew_token,
     verify_password,
 )
@@ -190,3 +194,34 @@ def test_dummy_password_hash_is_a_real_argon2_hash():
     # built once, reused
     assert dummy_password_hash() is h
     assert not verify_password("anything", h)
+
+
+# --- maximum session age, counted from sign-in ---
+
+def test_new_token_carries_its_sign_in_time():
+    issued = datetime.now(timezone.utc)
+    token = create_access_token(user_id=1, nick="x", secret=SECRET, expires_days=7, now=issued)
+    assert decode_access_token(token, SECRET)["auth_time"] == _ts(issued)
+
+
+def test_renewed_token_keeps_the_sign_in_time():
+    token = create_access_token(user_id=1, nick="x", secret=SECRET, expires_days=7, signed_in_at=_ts(NOW))
+    assert decode_access_token(token, SECRET)["auth_time"] == _ts(NOW)
+
+
+@pytest.mark.parametrize("raw", [None, "", "  ", "abc", "0", "-5", "1.5"])
+def test_max_age_falls_back_to_180_days(raw):
+    assert session_max_age_days(raw) == 180
+
+
+def test_max_age_can_be_set():
+    assert session_max_age_days("30") == 30
+
+
+def test_session_ends_exactly_at_the_max_age():
+    assert not is_session_too_old(_ts(NOW - timedelta(days=30, seconds=-1)), NOW, 30)
+    assert is_session_too_old(_ts(NOW - timedelta(days=30)), NOW, 30)
+
+
+def test_token_without_a_sign_in_time_is_not_too_old():
+    assert not is_session_too_old(None, NOW, 30)
