@@ -15,7 +15,8 @@ class RegisterRequest(BaseModel):
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str
+    # same maximum as registration, no minimum: a wrong password is just a 401
+    password: str = Field(max_length=128)
 
 
 class VerifyEmailRequest(BaseModel):
