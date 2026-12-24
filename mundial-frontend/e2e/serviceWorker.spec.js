@@ -56,3 +56,19 @@ test('service worker drops old caches, keeps only this build and never caches th
   expect(paths).toContain('/index.html');
   expect(paths.filter((p) => !p.startsWith('/assets/') && p !== '/index.html')).toEqual([]);
 });
+
+test('service worker never keeps the app page served in place of a missing build file', async ({ page }) => {
+  await mockApi(page);
+  await page.goto('/login');
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  await expect(page.getByRole('button', { name: 'Zaloguj się' })).toBeVisible();
+
+  // vite preview, like a catch-all rewrite, answers an unknown file with index.html
+  const type = await page.evaluate(async () => (await fetch('/assets/gone-old.js')).headers.get('content-type'));
+  expect(type).toContain('text/html');
+  // a real file asked after it shows the cache had time to store
+  const css = await page.evaluate(() => document.querySelector('link[rel="stylesheet"][href^="/assets/"]').getAttribute('href'));
+  await page.evaluate((href) => fetch(href), css);
+  await expect.poll(() => cachedPaths(page)).toContain(css);
+  expect(await cachedPaths(page)).not.toContain('/assets/gone-old.js');
+});
