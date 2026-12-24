@@ -1,5 +1,6 @@
 # 422 answers in Polish. FastAPI's list shape stays (loc, type, ctx, msg),
-# the front builds its own text from type + ctx, login / register show msg
+# the front builds its own text from type + ctx, login / register show msg.
+# nothing the client sent is repeated back: no "input", ctx only describes the rule
 
 from fastapi import Request
 from fastapi.encoders import jsonable_encoder
@@ -78,7 +79,20 @@ def polish_message(error: dict) -> str:
     return f"{label}: {text}" if label else text
 
 
+# ctx keys that describe the rule itself, only these are passed on
+_RULE_CTX = ("le", "lt", "ge", "gt", "min_length", "max_length", "expected", "pattern")
+
+
+def public_error(error: dict) -> dict:
+    # one pydantic error as the client gets it
+    item = {"type": error.get("type"), "loc": error.get("loc"), "msg": polish_message(error)}
+    ctx = {key: value for key, value in (error.get("ctx") or {}).items() if key in _RULE_CTX}
+    if ctx:
+        item["ctx"] = ctx
+    return item
+
+
 async def validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
-    # same 422 + detail list as FastAPI, only msg is Polish
-    detail = [{**error, "msg": polish_message(error)} for error in exc.errors()]
+    # same 422 + detail list as FastAPI, with a Polish msg and without the input
+    detail = [public_error(error) for error in exc.errors()]
     return JSONResponse(status_code=422, content={"detail": jsonable_encoder(detail)})

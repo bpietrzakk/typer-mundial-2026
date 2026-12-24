@@ -1,11 +1,17 @@
 import os
+import threading
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # JWT_SECRET must be set BEFORE we import the app, otherwise the cookie
 # helper inside the router blows up on first request
 os.environ.setdefault("JWT_SECRET", "test-secret-string-at-least-32-chars-long")
 os.environ.setdefault("JWT_EXPIRE_DAYS", "7")
 
+import jwt  # noqa: E402
 import pytest  # noqa: E402
+from fastapi import HTTPException, Request, Response  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
@@ -14,6 +20,12 @@ from domain.auth import create_access_token, decode_access_token  # noqa: E402
 from main import app  # noqa: E402
 from routers import auth as auth_module  # noqa: E402
 from routers import deps as deps_module  # noqa: E402
+from schemas.models import (  # noqa: E402
+    ForgotPasswordRequest,
+    LoginRequest,
+    RegisterRequest,
+    ResendVerificationRequest,
+)
 
 
 SECRET = os.environ["JWT_SECRET"]
@@ -273,6 +285,125 @@ def test_resend_verification_unknown_email_still_204(monkeypatch):
     resp = client.post("/auth/resend-verification", json={"email": "x@example.com"})
     assert resp.status_code == 204
     assert calls == []
+
+
+def test_resend_verification_is_limited_per_mailbox(monkeypatch):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: FAKE_USER)
+    monkeypatch.setattr(auth_module, "create_email_verification_token", lambda *a: None)
+    sent = []
+    monkeypatch.setattr(auth_module, "send_verification_email", lambda to, token: sent.append(to))
+
+    def resend(email, ip):
+        return client.post("/auth/resend-verification", json={"email": email}, headers={"x-forwarded-for": ip})
+
+    spellings = ("b@example.com", "B@example.com", "b@EXAMPLE.com")
+    for i, email in enumerate(spellings):
+        assert resend(email, f"3.3.3.{i}").status_code == 204
+
+    assert resend("b@example.com", "4.4.4.4").status_code == 429
+    assert len(sent) == len(spellings)
+    # another mailbox is not affected
+    assert resend("c@example.com", "4.4.4.4").status_code == 204
+
+
+# --- maximum session age: sliding renewal stops this long after sign-in ---
+
+def _token(signed_in_days_ago: float, issued_days_ago: float = 0) -> str:
+    now = datetime.now(timezone.utc)
+    return create_access_token(
+        user_id=1, nick="bartek", secret=SECRET, expires_days=7,
+        now=now - timedelta(days=issued_days_ago),
+        signed_in_at=int((now - timedelta(days=signed_in_days_ago)).timestamp()),
+    )
+
+
+def _token_without_sign_in_time(issued_days_ago: float) -> str:
+    # the shape of every cookie handed out before this limit existed
+    issued = datetime.now(timezone.utc) - timedelta(days=issued_days_ago)
+    payload = {
+        "sub": "1", "nick": "bartek",
+        "iat": int(issued.timestamp()), "exp": int((issued + timedelta(days=400)).timestamp()),
+    }
+    return jwt.encode(payload, SECRET, algorithm="HS256")
+
+
+def _renewed_claims(resp) -> dict:
+    # the last Set-Cookie wins in the browser
+    cookie = resp.headers.get_list("set-cookie")[-1]
+    return decode_access_token(cookie.split("access_token=")[1].split(";")[0], SECRET)
+
+
+@pytest.fixture
+def signed_in(monkeypatch):
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: dict(FAKE_USER))
+    monkeypatch.delenv("SESSION_MAX_AGE_DAYS", raising=False)
+
+
+@pytest.mark.parametrize("days, expected", [(179, 200), (181, 401)])
+def test_session_lasts_180_days_from_sign_in(signed_in, days, expected):
+    resp = client.get("/auth/me", cookies={"access_token": _token(signed_in_days_ago=days)})
+    assert resp.status_code == expected
+
+
+def test_max_session_age_can_be_changed_by_env(signed_in, monkeypatch):
+    monkeypatch.setenv("SESSION_MAX_AGE_DAYS", "10")
+    resp = client.get("/auth/me", cookies={"access_token": _token(signed_in_days_ago=11)})
+    assert resp.status_code == 401
+    assert resp.json()["detail"] == "Sesja wygasła, zaloguj się ponownie"
+
+
+@pytest.mark.parametrize("method, path, body", [
+    ("get", "/auth/me", None),
+    ("post", "/auth/refresh", None),
+    ("patch", "/auth/profile", {"nick": "nowy"}),
+])
+def test_renewal_keeps_the_sign_in_time(signed_in, monkeypatch, method, path, body):
+    monkeypatch.setattr(auth_module, "update_nick", lambda uid, nick: {**FAKE_USER, "nick": nick})
+    token = _token(signed_in_days_ago=100, issued_days_ago=2)
+    signed_in_at = decode_access_token(token, SECRET)["auth_time"]
+
+    resp = client.request(method, path, json=body, cookies={"access_token": token})
+
+    assert resp.status_code == 200
+    for cookie in resp.headers.get_list("set-cookie"):
+        renewed = cookie.split("access_token=")[1].split(";")[0]
+        assert decode_access_token(renewed, SECRET)["auth_time"] == signed_in_at
+
+
+@pytest.mark.parametrize("max_age_days", [None, "1"])
+def test_existing_session_stays_signed_in_and_starts_counting_at_renewal(signed_in, monkeypatch, max_age_days):
+    if max_age_days:
+        monkeypatch.setenv("SESSION_MAX_AGE_DAYS", max_age_days)
+    token = _token_without_sign_in_time(issued_days_ago=300)
+
+    resp = client.get("/auth/me", cookies={"access_token": token})
+
+    assert resp.status_code == 200
+    assert _renewed_claims(resp)["auth_time"] == pytest.approx(datetime.now(timezone.utc).timestamp(), abs=5)
+
+
+def test_signing_in_starts_a_new_session(monkeypatch):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: {**FAKE_USER, "password_hash": "h"})
+    monkeypatch.setattr(auth_module, "verify_password", lambda p, h: True)
+
+    resp = client.post("/auth/login", json={"email": "b@example.com", "password": "ok"})
+
+    assert _renewed_claims(resp)["auth_time"] == pytest.approx(datetime.now(timezone.utc).timestamp(), abs=5)
+
+
+def test_changing_the_password_counts_as_signing_in_again(signed_in, monkeypatch):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: {**FAKE_USER, "password_hash": "h"})
+    monkeypatch.setattr(auth_module, "verify_password", lambda p, h: True)
+    monkeypatch.setattr(auth_module, "change_password", lambda *a: None)
+
+    resp = client.post(
+        "/auth/change-password",
+        json={"current_password": "old-password", "new_password": "new-password-123"},
+        cookies={"access_token": _token(signed_in_days_ago=100)},
+    )
+
+    assert resp.status_code == 204
+    assert _renewed_claims(resp)["auth_time"] == pytest.approx(datetime.now(timezone.utc).timestamp(), abs=5)
 
 
 # --- login gate when REQUIRE_VERIFIED_EMAIL=true ---
@@ -573,3 +704,185 @@ def test_login_with_unknown_email_still_runs_a_password_verify(monkeypatch):
     assert resp.status_code == 401
     assert len(hashes) == 1
     assert hashes[0].startswith("$argon2id$")
+
+
+# --- limits: attempts are counted as they start ---
+
+@pytest.fixture
+def slow_lock_check(monkeypatch):
+    # a short pause right after the lock is looked up, so that requests overlap
+    from routers import limits
+
+    real = limits.locked_until
+
+    def locked_until(*args):
+        result = real(*args)
+        time.sleep(0.01)
+        return result
+
+    monkeypatch.setattr(limits, "locked_until", locked_until)
+
+
+def _request(ip: str) -> Request:
+    return Request({"type": "http", "headers": [], "client": (ip, 1)})
+
+
+def _status(call) -> int:
+    try:
+        call()
+    except HTTPException as exc:
+        return exc.status_code
+    return 200
+
+
+def _together(calls: list) -> Counter:
+    with ThreadPoolExecutor(len(calls)) as pool:
+        return Counter(pool.map(_status, calls))
+
+
+def _login(email: str, password: str, ip: str):
+    body = LoginRequest(email=email, password=password)
+    return lambda: auth_module.login(body, _request(ip), Response())
+
+
+@pytest.fixture
+def passwords(monkeypatch):
+    # "right-password" is the good one. returns the passwords that were checked
+    checked = []
+
+    def verify(password, _hash):
+        checked.append(password)
+        time.sleep(0.05)
+        return password == "right-password"
+
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: dict(FAKE_USER, password_hash="hash"))
+    monkeypatch.setattr(auth_module, "verify_password", verify)
+    return checked
+
+
+def test_email_login_limit_counts_attempts_from_every_address(passwords, slow_lock_check):
+    statuses = _together([_login("b@example.com", "wrong", f"2.2.2.{i}") for i in range(30)])
+
+    assert statuses == {401: 10, 429: 20}
+    assert len(passwords) == 10
+
+
+@pytest.mark.parametrize("password, answer, afterwards", [("right-password", 200, 200), ("wrong", 401, 429)])
+@pytest.mark.parametrize("wrong_before", [0, 4])
+def test_logins_beyond_the_free_room_are_refused_at_once(
+    monkeypatch, passwords, slow_lock_check, wrong_before, password, answer, afterwards,
+):
+    # one address: failures and attempts in progress fill up to 20 together
+    for i in range(wrong_before):
+        assert _status(_login(f"w{i}@example.com", "wrong", "3.3.3.3")) == 401
+    room = 20 - wrong_before
+    others_answered = threading.Event()
+    monkeypatch.setattr(
+        auth_module, "verify_password", lambda p, h: others_answered.wait(5) and p == "right-password",
+    )
+
+    with ThreadPoolExecutor(60) as pool:
+        futures = [pool.submit(_status, _login(f"u{i}@example.com", password, "3.3.3.3")) for i in range(60)]
+        done = as_completed(futures, timeout=4)
+        first = [next(done).result() for _ in range(60 - room)]
+        others_answered.set()
+
+    assert first == [429] * (60 - room)
+    assert Counter(f.result() for f in futures) == {answer: room, 429: 60 - room}
+    assert _status(_login("b@example.com", "right-password", "3.3.3.3")) == afterwards
+    assert auth_module._LOGIN_IN_PROGRESS == {}
+
+
+@pytest.mark.parametrize("friends", [6, 20])
+def test_friends_on_one_address_can_sign_in_at_the_same_moment(monkeypatch, passwords, friends):
+    all_in = threading.Barrier(friends)
+    monkeypatch.setattr(auth_module, "verify_password", lambda p, h: all_in.wait(5) >= 0)
+
+    statuses = _together([_login(f"u{i}@example.com", "right-password", "7.7.7.7") for i in range(friends)])
+
+    assert statuses == {200: friends}
+
+
+@pytest.mark.parametrize("broken", ["get_user_by_email", "verify_password"])
+def test_login_that_breaks_on_our_side_holds_nothing_back(monkeypatch, passwords, broken):
+    def fail(*args):
+        raise RuntimeError("database is away")
+
+    monkeypatch.setattr(auth_module, broken, fail)
+
+    # more times than any limit allows
+    for _ in range(25):
+        with pytest.raises(RuntimeError):
+            _login("b@example.com", "wrong", "4.4.4.4")()
+    assert auth_module._LOGIN_IN_PROGRESS == {}
+
+
+def test_failure_stays_counted_when_a_success_finishes_first(monkeypatch, passwords):
+    def verify(password, _hash):
+        if password == "wrong":
+            # the right password comes in while this one is still being checked
+            assert _status(_login("b@example.com", "right-password", "6.6.6.6")) == 200
+        return password == "right-password"
+
+    monkeypatch.setattr(auth_module, "verify_password", verify)
+
+    assert _status(_login("b@example.com", "wrong", "6.6.6.6")) == 401
+
+    assert len(auth_module._LOGIN_RATE_LIMIT["6.6.6.6"].attempts) == 1
+    assert len(auth_module._LOGIN_EMAIL_RATE_LIMIT["b@example.com"].attempts) == 1
+
+
+@pytest.mark.parametrize("route, body_model, body, allowed", [
+    ("forgot_password", ForgotPasswordRequest, {"email": "b@example.com"}, 3),
+    ("resend_verification", ResendVerificationRequest, {"email": "b@example.com"}, 3),
+    ("register", RegisterRequest, {"nick": "bartek", "email": "b@example.com", "password": "password-123"}, 10),
+])
+def test_mail_and_sign_up_limits_count_requests_as_they_start(
+    monkeypatch, slow_lock_check, route, body_model, body, allowed,
+):
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: None)
+    monkeypatch.setattr(auth_module, "create_user", lambda n, e, p: dict(FAKE_USER))
+    monkeypatch.setattr(auth_module, "hash_password", lambda p: "hash")
+    monkeypatch.setattr(auth_module, "_issue_verification", lambda user: None)
+    endpoint = getattr(auth_module, route)
+    extra = (Response(),) if route == "register" else ()
+
+    statuses = _together([
+        lambda: endpoint(body_model(**body), _request("5.5.5.5"), *extra) for _ in range(30)
+    ])
+
+    assert statuses == {200: allowed, 429: 30 - allowed}
+
+
+def test_register_nick_with_a_nul_character_returns_422(monkeypatch):
+    seen = []
+    monkeypatch.setattr(auth_module, "create_user", lambda *a: seen.append(a))
+    resp = client.post(
+        "/auth/register", json={"nick": "bar\x00tek", "email": "b@example.com", "password": "password-123"},
+    )
+    assert resp.status_code == 422
+    assert seen == []
+
+
+def test_profile_nick_with_a_nul_character_returns_422(monkeypatch):
+    seen = []
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: dict(FAKE_USER))
+    monkeypatch.setattr(auth_module, "update_nick", lambda *a: seen.append(a))
+    token = create_access_token(user_id=1, nick="bartek", secret=SECRET, expires_days=7)
+    resp = client.patch("/auth/profile", json={"nick": "bar\x00tek"}, cookies={"access_token": token})
+    assert resp.status_code == 422
+    assert seen == []
+
+
+def test_failures_older_than_the_window_do_not_fill_the_ip_ceiling(monkeypatch):
+    from domain.rate_limit import LOGIN_IP_CEILING, RateLimitState
+
+    # 20 failures from one address, each more than a minute old and alone in its
+    # window. only failures from the last 60 seconds fill the ceiling, so the next
+    # login gets its normal answer (401), not a 429
+    now = datetime.now(timezone.utc)
+    old = [now - timedelta(seconds=70 * (i + 1)) for i in range(LOGIN_IP_CEILING)]
+    auth_module._LOGIN_RATE_LIMIT["8.8.8.8"] = RateLimitState(attempts=old)
+    monkeypatch.setattr(auth_module, "get_user_by_email", lambda email: None)
+
+    assert _fail_login(email="new@example.com", xff="8.8.8.8").status_code == 401

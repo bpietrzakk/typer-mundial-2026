@@ -4,18 +4,23 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, EmailStr, Field
 
 
+# the database cannot hold this character in text
+_NO_NUL = r"^[^\x00]*$"
+
+
 # --- auth: request bodies ---
 
 class RegisterRequest(BaseModel):
     # min/max are conservative — frontend mirrors these limits
-    nick: str = Field(min_length=2, max_length=32)
+    nick: str = Field(min_length=2, max_length=32, pattern=_NO_NUL)
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
 
 
 class LoginRequest(BaseModel):
     email: EmailStr
-    password: str
+    # same maximum as registration, no minimum: a wrong password is just a 401
+    password: str = Field(max_length=128)
 
 
 class VerifyEmailRequest(BaseModel):
@@ -38,7 +43,7 @@ class ResetPasswordRequest(BaseModel):
 
 
 class ChangeNickRequest(BaseModel):
-    nick: str = Field(min_length=2, max_length=32)
+    nick: str = Field(min_length=2, max_length=32, pattern=_NO_NUL)
 
 
 class ChangePasswordRequest(BaseModel):
@@ -180,7 +185,7 @@ class RankingEntry(BaseModel):
 # --- private leagues ---
 
 class CreateLeagueRequest(BaseModel):
-    name: str = Field(min_length=2, max_length=64)
+    name: str = Field(min_length=2, max_length=64, pattern=_NO_NUL)
     # deprecated, ignored: every league ranks by its coupons (docs/decisions.md #014)
     ranking_mode: Literal["scope", "coupon"] | None = None
     # left out = database default (10)
@@ -191,7 +196,7 @@ class CreateLeagueRequest(BaseModel):
 
 class JoinLeagueRequest(BaseModel):
     # join codes are exactly 8 chars from a fixed alphabet (domain/leagues.py)
-    join_code: str = Field(min_length=8, max_length=8)
+    join_code: str = Field(min_length=8, max_length=8, pattern=_NO_NUL)
 
 
 class LeagueSummary(BaseModel):
@@ -361,7 +366,7 @@ class LeagueBonusQuestionRequest(BaseModel):
     points: int = Field(strict=True)
     deadline_at: datetime
     # team_pick only: own question text + how many correct teams (1..10)
-    title: str | None = Field(default=None, max_length=500)
+    title: str | None = Field(default=None, max_length=500, pattern=_NO_NUL)
     answers_count: int = Field(default=1, strict=True)
 
 

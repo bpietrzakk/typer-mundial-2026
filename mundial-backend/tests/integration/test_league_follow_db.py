@@ -109,3 +109,10 @@ def test_backfill_012_follows_existing_scopes(conn, app_pool):
     assert _followed(conn, u["ala"]) == {"EPL"}
     assert _followed(conn, u["bartek"]) == {"EPL"}
     assert _followed(conn, u["celina"]) == set()
+
+
+def test_join_code_is_taken_in_any_letter_case(world, api):
+    league = api("ala").post("/leagues", json={"name": "Biuro"}).json()
+    resp = api("bartek").post("/leagues/join", json={"join_code": league["join_code"].lower()})
+    assert resp.status_code == 200
+    assert resp.json()["join_code"] == league["join_code"]

@@ -25,10 +25,12 @@ SQL_INSERT_LEAGUE_MEMBER = """
     VALUES (%s, %s, %s)
 """
 
+# codes are generated in upper case only, players may type them in any case
+# (the invite preview does the same)
 SQL_GET_LEAGUE_BY_CODE = """
     SELECT id, name, owner_user_id, join_code, created_at
     FROM private_leagues
-    WHERE join_code = %s
+    WHERE UPPER(join_code) = UPPER(%s)
 """
 
 # joined with owner nick so the response can show "owner: bartek" without

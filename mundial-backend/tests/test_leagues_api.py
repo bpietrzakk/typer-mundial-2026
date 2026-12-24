@@ -1,15 +1,20 @@
 import os
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 os.environ.setdefault("JWT_SECRET", "test-secret-string-at-least-32-chars-long")
 os.environ.setdefault("JWT_EXPIRE_DAYS", "7")
 
 import pytest  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from domain.auth import create_access_token  # noqa: E402
 from main import app  # noqa: E402
 from routers import deps as deps_module  # noqa: E402
 from routers import leagues as leagues_module  # noqa: E402
+from schemas.models import JoinLeagueRequest  # noqa: E402
 
 
 SECRET = os.environ["JWT_SECRET"]
@@ -162,6 +167,15 @@ def test_create_league_too_short_returns_422(monkeypatch):
     assert resp.status_code == 422
 
 
+def test_create_league_name_with_a_nul_character_returns_422(monkeypatch):
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: USER)
+    seen = []
+    monkeypatch.setattr(leagues_module, "create_league", lambda name, owner_id: seen.append(name))
+    resp = client.post("/leagues", json={"name": "Biu\x00ro"}, cookies=_cookie_for(USER))
+    assert resp.status_code == 422
+    assert seen == []
+
+
 # --- POST /leagues/join ---
 
 def test_join_league_returns_200_with_full_member_list(monkeypatch):
@@ -216,12 +230,120 @@ def test_join_when_already_member_returns_409(monkeypatch):
     assert "Już" in resp.json()["detail"]
 
 
+def test_join_code_with_a_nul_character_returns_422(monkeypatch):
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: USER)
+    seen = []
+    monkeypatch.setattr(leagues_module, "join_league", lambda code, uid: seen.append(code))
+    resp = client.post(
+        "/leagues/join", json={"join_code": "ABCD\x00345"}, cookies=_cookie_for(USER),
+    )
+    assert resp.status_code == 422
+    assert seen == []
+
+
+def test_preview_code_with_a_nul_character_is_not_found(monkeypatch):
+    seen = []
+    monkeypatch.setattr(leagues_module, "get_league_preview_by_code", seen.append)
+    resp = client.get("/leagues/preview/ABCD%00345")
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Nie znaleziono ligi z tym kodem"
+    assert seen == []
+
+
 def test_join_with_short_code_returns_422(monkeypatch):
     monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: USER)
     resp = client.post(
         "/leagues/join", json={"join_code": "ABC"}, cookies=_cookie_for(USER),
     )
     assert resp.status_code == 422
+
+
+# --- join: wrong codes are limited per player ---
+
+def _join(user, code="ZZZZZZZZ", ip="5.5.5.5"):
+    client.cookies.clear()
+    return client.post(
+        "/leagues/join", json={"join_code": code}, cookies=_cookie_for(user), headers={"x-forwarded-for": ip},
+    )
+
+
+@pytest.fixture
+def join_codes(monkeypatch):
+    # ABCD2345 exists, anything else does not. returns the codes that reached the database
+    from db.queries import AlreadyMember, LeagueNotFound
+    seen = []
+
+    def join(code, user_id):
+        seen.append(code)
+        if code != "ABCD2345":
+            raise LeagueNotFound()
+        raise AlreadyMember()
+
+    monkeypatch.setattr(deps_module, "get_user_by_id", lambda uid: dict(USER if uid == USER["id"] else OTHER))
+    monkeypatch.setattr(leagues_module, "join_league", join)
+    return seen
+
+
+def test_join_pauses_after_ten_wrong_codes(join_codes):
+    assert [_join(USER).status_code for _ in range(10)] == [404] * 10
+
+    # also with a good code and from another address, until the pause ends
+    resp = _join(USER, code="ABCD2345", ip="6.6.6.6")
+    assert resp.status_code == 429
+    assert resp.json()["detail"].startswith("Zbyt wiele prób, spróbuj ponownie za")
+    assert len(join_codes) == 10
+
+
+def test_join_pause_is_per_player_not_per_address(join_codes):
+    for _ in range(10):
+        _join(USER)
+    assert _join(USER).status_code == 429
+    assert _join(OTHER).status_code == 404
+
+
+def test_opening_the_invite_of_my_own_league_is_not_counted(join_codes):
+    assert [_join(USER, code="ABCD2345").status_code for _ in range(30)] == [409] * 30
+
+
+def test_attempts_are_counted_as_they_start(monkeypatch):
+    from db.queries import LeagueNotFound
+    seen = []
+
+    def join(code, user_id):
+        seen.append(code)
+        time.sleep(0.2)  # long enough for all of them to be in flight together
+        raise LeagueNotFound()
+
+    monkeypatch.setattr(leagues_module, "join_league", join)
+
+    def attempt(_):
+        try:
+            leagues_module.join_existing_league(JoinLeagueRequest(join_code="ZZZZZZZZ"), current_user=dict(USER))
+        except HTTPException as exc:
+            return exc.status_code
+
+    with ThreadPoolExecutor(30) as pool:
+        statuses = list(pool.map(attempt, range(30)))
+    assert Counter(statuses) == {404: 10, 429: 20}
+    assert len(seen) == 10
+
+
+def test_a_good_code_after_nine_wrong_ones_is_not_counted(join_codes):
+    for _ in range(9):
+        _join(USER)
+    assert _join(USER, code="ABCD2345").status_code == 409
+    assert _join(USER).status_code == 404
+    assert _join(USER).status_code == 429
+
+
+def test_a_failure_of_ours_is_not_counted(monkeypatch):
+    def broken(code, user_id):
+        raise RuntimeError("database is away")
+
+    monkeypatch.setattr(leagues_module, "join_league", broken)
+    for _ in range(15):
+        with pytest.raises(RuntimeError):
+            leagues_module.join_existing_league(JoinLeagueRequest(join_code="ABCD2345"), current_user=dict(USER))
 
 
 # --- GET /leagues/{id} ---

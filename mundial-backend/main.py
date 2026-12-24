@@ -8,7 +8,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from db.connection import PoolBusy
 from db.queries.health import ping_db
@@ -28,6 +28,7 @@ from routers import leagues as leagues_router
 from routers import matches as matches_router
 from routers import predictions as predictions_router
 from routers import ranking as ranking_router
+from routers.security_headers import SECURITY_HEADERS, SecurityHeadersMiddleware
 from routers.validation import validation_error_handler
 from services.sync import run_scheduler
 
@@ -122,6 +123,9 @@ app.add_middleware(
 # match lists and rankings are big JSON, small answers are not worth compressing
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
+# added last = outermost, so preflight answers get the headers too
+app.add_middleware(SecurityHeadersMiddleware)
+
 # 422 with Polish messages, same detail list as FastAPI's
 app.add_exception_handler(RequestValidationError, validation_error_handler)
 
@@ -130,6 +134,13 @@ app.add_exception_handler(RequestValidationError, validation_error_handler)
 async def pool_busy_handler(_request: Request, _exc: PoolBusy) -> JSONResponse:
     # every db connection stayed busy too long — tell the client to retry
     return JSONResponse(status_code=503, content={"detail": "Serwer jest chwilowo przeciążony, spróbuj ponownie"})
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(_request: Request, _exc: Exception) -> PlainTextResponse:
+    # starlette sends this one outside the middlewares, so it sets the headers
+    # itself. the error is still raised to the server, which logs it
+    return PlainTextResponse("Internal Server Error", status_code=500, headers=SECURITY_HEADERS)
 
 
 @app.api_route("/health/live", methods=["GET", "HEAD"])

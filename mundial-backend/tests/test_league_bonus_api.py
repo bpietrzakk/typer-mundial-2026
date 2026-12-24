@@ -714,6 +714,21 @@ TEAM_PICK_BODY = {
 WOLVES = {"id": 3, "name": "Wolves", "short_name": "WOL", "crest_url": None}
 
 
+def test_team_pick_title_with_a_nul_character_returns_422(monkeypatch):
+    cookies = _as(monkeypatch, OWNER)
+    seen = []
+
+    def fake_create(*args):
+        seen.append(args)
+        return 4
+
+    _setup_create(monkeypatch, create=fake_create)
+    body = {**TEAM_PICK_BODY, "title": "Kto\x00 spadnie"}
+    resp = client.post(f"/leagues/{LEAGUE_ID}/bonus-questions", json=body, cookies=cookies)
+    assert resp.status_code == 422
+    assert seen == []
+
+
 def test_create_team_pick_passes_title_and_answers_count(monkeypatch):
     cookies = _as(monkeypatch, OWNER)
     captured = {}
